@@ -1,5 +1,6 @@
 package engine
 
+import "core:math"
 import "core:mem"
 import "core:slice"
 
@@ -58,4 +59,77 @@ term_stats_tf :: proc(ts: ^Term_Stats, id: u32) -> u32 {
 		}
 	}
 	return 0
+}
+
+// IDF de Robertson (não-negativo): ln(1 + (N - df + 0.5) / (df + 0.5)).
+bm25_idf :: proc(n_docs, df: int) -> f32 {
+	return math.ln(1 + (f32(n_docs) - f32(df) + 0.5) / (f32(df) + 0.5))
+}
+
+// Recalcula statistical_score e recency_weight de todas as mensagens para a
+// query do turno (os termos de term_stats[query_index]). Custo por turno:
+// |termos únicos da query| × N buscas binárias — os TF por mensagem já estão
+// cacheados desde a entrada de cada mensagem.
+rank_messages :: proc(ctx: ^Chat_Context, query_index: int, allocator: mem.Allocator,
+	alpha := RECENCY_ALPHA, lambda := RECENCY_LAMBDA) {
+	n := len(ctx.messages)
+	if n == 0 {
+		return
+	}
+	query := &ctx.term_stats[query_index]
+
+	// df de cada termo da query sobre o corpus inteiro.
+	dfs := make([]u32, len(query.ids), allocator)
+	avgdl: f32 = 0
+	for i in 0 ..< n {
+		avgdl += f32(ctx.term_stats[i].total)
+	}
+	avgdl /= f32(n)
+	for qid, qi in query.ids {
+		df: u32 = 0
+		for i in 0 ..< n {
+			if term_stats_tf(&ctx.term_stats[i], qid) > 0 {
+				df += 1
+			}
+		}
+		dfs[qi] = df
+	}
+
+	raw := make([]f32, n, allocator)
+	max_score: f32 = 0
+	for i in 0 ..< n {
+		ts := &ctx.term_stats[i]
+		dl := f32(ts.total)
+		s: f32 = 0
+		for qid, qi in query.ids {
+			tf := f32(term_stats_tf(ts, qid))
+			if tf == 0 {
+				continue
+			}
+			idf := bm25_idf(n, int(dfs[qi]))
+			s += idf * (tf * (BM25_K1 + 1)) /
+				(tf + BM25_K1 * (1 - BM25_B + BM25_B * dl / avgdl))
+		}
+		raw[i] = s
+		if s > max_score {
+			max_score = s
+		}
+	}
+
+	for i in 0 ..< n {
+		norm: f32 = 0
+		if max_score > 0 {
+			norm = raw[i] / max_score
+		}
+		dt := f32(n - 1 - i)
+		ctx.scores[i].statistical_score = norm
+		ctx.scores[i].recency_weight = math.exp(-lambda * dt)
+	}
+}
+
+// Score_final = (1-α)·BM25_norm + α·recency. Soma ponderada (não produto):
+// não zera mensagens antigas com definições cruciais quando a query não
+// repete os termos exatos.
+final_score :: proc(s: Message_Score, alpha := RECENCY_ALPHA) -> f32 {
+	return (1 - alpha) * s.statistical_score + alpha * s.recency_weight
 }
