@@ -57,6 +57,13 @@ push_message :: proc(ctx: ^Chat_Context, tok: ^Tokenizer, role, content: string)
 	append(&ctx.term_stats, term_stats_build(tokens, alloc))
 }
 
+// Variante sem tokenização para testes/ingestão de conteúdo já processado.
+push_message_raw :: proc(ctx: ^Chat_Context, role, content: string) {
+	append(&ctx.messages, Message{role = role, content = content})
+	append(&ctx.scores, Message_Score{msg_index = len(ctx.messages) - 1})
+	append(&ctx.term_stats, Term_Stats{})
+}
+
 // Soma dos token_count de todas as mensagens. É a base para a decisão da
 // sliding window com âncora (Fase 2).
 total_tokens :: proc(ctx: ^Chat_Context) -> u32 {
