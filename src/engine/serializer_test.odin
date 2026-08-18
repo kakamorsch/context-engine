@@ -106,3 +106,20 @@ test_serialize_preserva_ordem_pos_janela :: proc(t: ^testing.T) {
 	testing.expect_value(t, lines, 4) // header + 3 sobreviventes
 	testing.expect(t, strings.contains(out, "  system,hello"), "âncora system ausente")
 }
+
+@(test)
+test_serialize_tron_formato :: proc(t: ^testing.T) {
+	arena: Request_Arena
+	err := request_arena_init(&arena)
+	testing.expect(t, err == nil, "arena init falhou")
+	defer request_arena_destroy(&arena)
+	alloc := request_arena_allocator(&arena)
+
+	ctx := chat_context_init(alloc)
+	push_message_raw(&ctx, "user", "hello")
+	push_message_raw(&ctx, "assistant", "world")
+
+	out := serialize_tron(&ctx, alloc)
+	expected := "class A: role,content\n\n{\"messages\":[A(\"user\",\"hello\"),A(\"assistant\",\"world\")]}"
+	testing.expect(t, out == expected, "TRON fora do formato esperado")
+}

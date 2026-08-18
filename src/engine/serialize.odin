@@ -84,3 +84,22 @@ serialize_toon :: proc(ctx: ^Chat_Context, allocator: mem.Allocator) -> string {
 	}
 	return strings.to_string(b)
 }
+
+// TRON: JSON superset com class instantiation para eliminar nomes de campo
+// repetidos no array uniforme. Strings sempre citadas (escape JSON).
+serialize_tron :: proc(ctx: ^Chat_Context, allocator: mem.Allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "class A: role,content\n\n{\"messages\":[")
+	for msg, i in ctx.messages {
+		if i > 0 {
+			strings.write_byte(&b, ',')
+		}
+		strings.write_string(&b, "A(")
+		write_escaped(&b, msg.role, true)
+		strings.write_byte(&b, ',')
+		write_escaped(&b, msg.content, true)
+		strings.write_byte(&b, ')')
+	}
+	strings.write_string(&b, "]}")
+	return strings.to_string(b)
+}
