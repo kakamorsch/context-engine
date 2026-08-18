@@ -116,6 +116,9 @@ run_cycle :: proc(tok: ^engine.Tokenizer, text: string, num_messages: int) {
 	for _ in 0 ..< num_messages {
 		engine.push_message(&ctx, tok, "user", text)
 	}
+	alloc := engine.request_arena_allocator(&arena)
+	engine.rank_messages(&ctx, len(ctx.messages) - 1, alloc)
+	bench_sink += u32(engine.window_enforce(&ctx, 1_000_000, alloc))
 	bench_sink += engine.total_tokens(&ctx)
 }
 
