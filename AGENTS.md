@@ -10,7 +10,9 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   BPE (byte-level, greedy longest-match, ranks estilo tiktoken em `data/vocab.bpe`).
 - **Fase 2 implementada**: relevância BM25 sobre ids de token (`relevance.odin`)
   + sliding window com âncoras (`window.odin`).
-- Fases 3–4: não implementadas.
+- **Fase 3 implementada**: serializers em `serialize.odin`. Formato escolhido:
+  **TOON** (`serialize_toon`) — decisão medida no payload real (tabela no README).
+- Fase 4: não implementada.
 
 ## Regras de código (DOD)
 
@@ -33,6 +35,9 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   (ex.: candidatos de poda em `window_enforce`).
 - **Janela**: `window_enforce` nunca poda as âncoras (índice 0 se `role == "system"`
   e a última mensagem) e preserva a ordem cronológica das sobreviventes.
+- **Serialização**: todo serializer escreve em `strings.Builder` com o allocator da
+  arena da requisição (zero heap fora dela). Escape centralizado em
+  `write_escaped` (`serialize.odin`) — não inventar variantes por formato.
 - Odin não tem closures: comparadores de sort não capturam variáveis — ordenar
   structs autocontidas `{index, score}`.
 
@@ -50,8 +55,8 @@ relativos ao cwd). Baselines medidos estão no README.
 
 ```
 src/engine/   package engine: memory.odin, context.odin, tokenizer.odin,
-              relevance.odin, window.odin + *_test.odin
-bench/        benchmark do pipeline (Fases 1+2; package main, importa ../src/engine)
+              relevance.odin, window.odin, serialize.odin + *_test.odin
+bench/        benchmark do pipeline (Fases 1–3; package main, importa ../src/engine)
 data/         vocab.bpe (cl100k_base, ~100k ranks), test_vocab.bpe (fixture de testes)
 docs/superpowers/plans/   planos de implementação por fase
 ```

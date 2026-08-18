@@ -4,13 +4,13 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1 e 2 implementadas
+## Status: Fases 1, 2 e 3 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
 | 1 | Arena por requisição, modelo de dados plano, tokenizador BPE | ✅ |
 | 2 | Motor de relevância BM25 + sliding window com âncora | ✅ |
-| 3 | Compactador de sintaxe (serialização TOON) | pendente |
+| 3 | Compactador de sintaxe (serialização TOON) | ✅ |
 | 4 | Despacho HTTP async + streaming passthrough | pendente |
 
 ## Componentes
@@ -40,11 +40,33 @@ enviado a LLMs, reduzindo latência e custo de tokens.
   `messages[0]` se `role == "system"` e a última mensagem. Compactação
   in-place preservando ordem cronológica.
 
+**Fase 3**
+- **Serializers** (`src/engine/serialize.odin`) — `serialize_toon` (escolhido),
+  `serialize_tron` e `serialize_json` (baseline) escrevem num
+  `strings.Builder` preso à arena da requisição (zero heap fora da arena).
+  Escape mínimo compartilhado (`write_escaped`): aspas só quando o valor tem
+  vírgula, aspas, backslash ou caractere de controle.
+
+## Decisão TOON vs TRON (medida no payload real)
+
+Tokens exatos via BPE do engine, 16 mensagens por ciclo:
+
+| Carga | JSON | TOON | TRON |
+|---|---|---|---|
+| 16 × 2KB (conteúdo longo) | 8836 tok | 8792 tok (**+0,5%**) | 8810 tok (+0,3%) |
+| 16 × 64B (chat curto) | 372 tok | 328 tok (**+11,8%**) | 346 tok (+7,0%) |
+| Overhead sintático (bytes) | ref | **−60,7%** | −48,7% |
+
+Conclusão: o TOON reduz **~61% do peso sintático** (meta do documento: ≥40% ✅)
+e vence o TRON nas duas cargas. Em conteúdo longo a redução total é pequena
+porque o conteúdo domina o payload — o ganho real do formato aparece em turnos
+curtos de chat. Serialização: 1,5–23µs por ciclo (meta < 50µs ✅).
+
 ## Uso
 
 ```sh
-odin test src/engine        # 13 testes (core:testing)
-odin run bench -o:speed     # benchmark de latência
+odin test src/engine        # 20 testes (core:testing)
+odin run bench -o:speed     # benchmark de latência + comparativo de serialização
 ```
 
 ## Baseline de benchmark
@@ -71,8 +93,9 @@ TF por mensagem: smoothsort da stdlib (14,3µs/msg) → radix sort LSD (7,9µs/m
 ## Layout
 
 ```
-src/engine/   package engine (memory, context, tokenizer, relevance, window + testes)
-bench/        benchmark do pipeline (Fases 1+2)
+src/engine/   package engine (memory, context, tokenizer, relevance, window,
+              serialize + testes)
+bench/        benchmark do pipeline (Fases 1–3)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/superpowers/plans/   planos de implementação por fase
 ```

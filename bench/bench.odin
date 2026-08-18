@@ -16,6 +16,7 @@
 package main
 
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "core:time"
 
@@ -64,7 +65,72 @@ main :: proc() {
 	fmt.print(typical.p99 < 1.0 ? "OK" : "FALHOU")
 	fmt.print(" | pesado ")
 	fmt.println(heavy.p99 < 1.0 ? "OK" : "FALHOU")
+
+	compare_serializers(&tok, text, "conteúdo longo")
+	short_text := text[:64]
+	compare_serializers(&tok, short_text, "chat curto realista")
+
 	fmt.printfln("(sink anti-otimização: %d)", bench_sink)
+}
+
+// Comparativo de serialização (Fase 3): bytes, tokens exatos (BPE do engine)
+// e tempo médio de serialização no cenário típico (16 msgs).
+compare_serializers :: proc(tok: ^engine.Tokenizer, text: string, label: string) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	Format :: struct {
+		name: string,
+		ser:  proc(ctx: ^engine.Chat_Context, allocator: mem.Allocator) -> string,
+	}
+	formats := []Format{
+		{"JSON", engine.serialize_json},
+		{"TOON", engine.serialize_toon},
+		{"TRON", engine.serialize_tron},
+	}
+
+	fmt.printfln("\nserialização (16 msgs x %dB, %s):", len(text), label)
+	ref_tokens: f64 = 0
+	ref_overhead: f64 = 0
+	for f in formats {
+		// Medição de bytes/tokens num contexto construído uma vez.
+		engine.request_arena_reset(&arena)
+		ctx := engine.chat_context_init(alloc)
+		for _ in 0 ..< 16 {
+			engine.push_message_raw(&ctx, "user", text)
+		}
+		payload := f.ser(&ctx, alloc)
+		tokens := engine.count_tokens(tok, payload)
+		overhead := f64(len(payload) - 16 * len(text)) // bytes estruturais do formato
+		if f.name == "JSON" {
+			ref_tokens = f64(tokens)
+			ref_overhead = overhead
+		}
+
+		// Tempo: só a chamada de serialização, com arena fresca por iteração
+		// (inclui o custo real de alocação do builder na arena).
+		total: time.Duration
+		for _ in 0 ..< NUM_ITERATIONS {
+			engine.request_arena_reset(&arena)
+			ctx2 := engine.chat_context_init(alloc)
+			for _ in 0 ..< 16 {
+				engine.push_message_raw(&ctx2, "user", text)
+			}
+			start := time.tick_now()
+			out := f.ser(&ctx2, alloc)
+			total += time.tick_since(start)
+			bench_sink += u32(out[0])
+		}
+		us := f64(total) / NUM_ITERATIONS / 1e3
+		reduction := 100 * (1 - f64(tokens) / ref_tokens)
+		ov_reduction := ref_overhead > 0 ? 100 * (1 - overhead / ref_overhead) : 0
+		fmt.printfln("  %s: %6d bytes | %6d tokens | %+5.1f%% tokens vs JSON | %+5.1f%% overhead vs JSON | %6.1f µs",
+			f.name, len(payload), tokens, reduction, ov_reduction, us)
+	}
 }
 
 Stats :: struct {
