@@ -1,5 +1,6 @@
 package engine
 
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 
@@ -65,5 +66,21 @@ serialize_json :: proc(ctx: ^Chat_Context, allocator: mem.Allocator) -> string {
 		strings.write_byte(&b, '}')
 	}
 	strings.write_string(&b, `]}`)
+	return strings.to_string(b)
+}
+
+// TOON tabular: header declara N e as colunas; uma linha por mensagem.
+serialize_toon :: proc(ctx: ^Chat_Context, allocator: mem.Allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "messages[")
+	fmt.sbprintf(&b, "%d", len(ctx.messages))
+	strings.write_string(&b, "]{role,content}:\n")
+	for msg in ctx.messages {
+		strings.write_string(&b, "  ")
+		write_escaped(&b, msg.role, false)
+		strings.write_byte(&b, ',')
+		write_escaped(&b, msg.content, false)
+		strings.write_byte(&b, '\n')
+	}
 	return strings.to_string(b)
 }
