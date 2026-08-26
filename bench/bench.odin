@@ -17,7 +17,10 @@ package main
 
 import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:slice"
+import "core:strings"
+import "core:thread"
 import "core:time"
 
 import engine "../src/engine"
@@ -70,7 +73,217 @@ main :: proc() {
 	short_text := text[:64]
 	compare_serializers(&tok, short_text, "chat curto realista")
 
+	bench_sse_parser(text)
+	bench_incremental(&tok, text)
+	bench_ttft()
+
 	fmt.printfln("(sink anti-otimização: %d)", bench_sink)
+}
+
+// ===================== Fase 4: streaming & IO =====================
+
+SSE_BENCH_EVENTS :: 2500 // ~300KB de stream sintético
+SSE_BENCH_ITERS :: 200
+TTFT_ITERS :: 200
+
+// Estado do callback de parser no bench: conta bytes e deltas.
+SSE_Bench_State :: struct {
+	bytes: int,
+	calls: int,
+}
+
+sse_bench_cb :: proc(user: rawptr, text: string) {
+	s := cast(^SSE_Bench_State)user
+	s.bytes += len(text)
+	s.calls += 1
+}
+
+// Monta um stream SSE sintético de chat-completions com `n` deltas de 64B
+// (payload ASCII sem escapes → fast path zero-copy do parser).
+make_sse_stream :: proc(n: int, payload64: string, allocator: mem.Allocator) -> []u8 {
+	b := strings.builder_make(allocator)
+	for _ in 0 ..< n {
+		strings.write_string(&b, `data: {"choices":[{"delta":{"content":"`)
+		strings.write_string(&b, payload64[:64])
+		strings.write_string(&b, `"}}]}`)
+		strings.write_string(&b, "\n\n")
+	}
+	strings.write_string(&b, "data: [DONE]\n\n")
+	return transmute([]u8)strings.to_string(b)
+}
+
+// Alimenta o parser com o stream em chunks de 4KB (simula segmentos TCP).
+sse_feed_all :: proc(p: ^engine.SSE_Parser, stream: []u8, s: ^SSE_Bench_State) {
+	CHUNK :: 4096
+	for off := 0; off < len(stream); off += CHUNK {
+		end := min(off + CHUNK, len(stream))
+		engine.sse_parser_feed(p, stream[off:end], sse_bench_cb, s)
+	}
+}
+
+// Throughput do parser SSE: stream alimentado em chunks de 4KB (simulando
+// segmentos TCP). Meta: ordem de GB/s — parsing nunca pode ser o gargalo.
+bench_sse_parser :: proc(text: string) {
+	stream := make_sse_stream(SSE_BENCH_EVENTS, text, context.allocator)
+	defer delete(stream)
+
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	state := SSE_Bench_State{}
+
+	// warmup
+	for _ in 0 ..< 10 {
+		engine.request_arena_reset(&arena)
+		p := engine.sse_parser_init(alloc)
+		sse_feed_all(&p, stream, &state)
+	}
+
+	durations := make([]time.Duration, SSE_BENCH_ITERS)
+	defer delete(durations)
+	for i in 0 ..< SSE_BENCH_ITERS {
+		engine.request_arena_reset(&arena)
+		start := time.tick_now()
+		p := engine.sse_parser_init(alloc)
+		sse_feed_all(&p, stream, &state)
+		durations[i] = time.tick_since(start)
+	}
+	slice.sort(durations)
+	p50 := time.duration_microseconds(durations[SSE_BENCH_ITERS / 2])
+	mbps := f64(len(stream)) / time.duration_seconds(durations[SSE_BENCH_ITERS / 2]) / 1e6
+	fmt.printfln("\nFase 4 — parser SSE: %dKB em %d chunks de 4KB | p50 %.1f µs | %.0f MB/s",
+		len(stream) / 1024, (len(stream) + 4095) / 4096, p50, mbps)
+}
+
+// Atualização incremental pós-[DONE]: push_message (BPE + Term_Stats) sobre
+// uma resposta de 2KB. Meta: < 20 µs.
+bench_incremental :: proc(tok: ^engine.Tokenizer, text: string) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	durations := make([]time.Duration, NUM_ITERATIONS)
+	defer delete(durations)
+	for i in 0 ..< NUM_ITERATIONS {
+		engine.request_arena_reset(&arena)
+		ctx := engine.chat_context_init(alloc)
+		engine.push_message(&ctx, tok, "user", "pergunta")
+		start := time.tick_now()
+		engine.push_message(&ctx, tok, "assistant", text)
+		durations[i] = time.tick_since(start)
+		bench_sink += engine.total_tokens(&ctx)
+	}
+	slice.sort(durations)
+	p50 := time.duration_microseconds(durations[NUM_ITERATIONS / 2])
+	p99 := time.duration_microseconds(durations[NUM_ITERATIONS * 99 / 100])
+	fmt.printfln("Fase 4 — incremental pós-[DONE] (2KB): p50 %.1f µs | p99 %.1f µs (meta < 20 µs)", p50, p99)
+}
+
+// Servidor loopback para o bench de TTFT: aceita `count` conexões, responde
+// SSE enlatado (headers + 1 chunk + 0) num único send.
+TTFT_Server :: struct {
+	listener: net.TCP_Socket,
+	response: string,
+	count:    int,
+}
+
+ttft_serve :: proc(data: rawptr) {
+	srv := cast(^TTFT_Server)data
+	for _ in 0 ..< srv.count {
+		client, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			return
+		}
+		buf: [4096]u8
+		net.recv_tcp(client, buf[:])
+		net.send_tcp(client, transmute([]u8)srv.response)
+		net.close(client)
+	}
+}
+
+// Rastreia a latência do primeiro chunk entregue ao consumidor.
+First_Tracker :: struct {
+	t0:    time.Tick,
+	first: time.Duration,
+	got:   bool,
+}
+
+first_chunk_cb :: proc(user: rawptr, chunk: []u8) {
+	tr := cast(^First_Tracker)user
+	if !tr.got {
+		tr.first = time.tick_since(tr.t0)
+		tr.got = true
+	}
+}
+
+// Overhead de TTFT: latência do primeiro byte até o primeiro on_text no
+// pipeline completo (dial + request + parse de headers + de-chunk + parser
+// SSE) menos o mesmo caminho em socket cru (dial + request + 1 recv).
+// Meta: < 0,1 ms de overhead.
+bench_ttft :: proc() {
+	event := `data: {"choices":[{"delta":{"content":"x"}}]}` + "\n\n"
+	response := fmt.tprintf(
+		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"%x\r\n%s\r\n0\r\n\r\n",
+		len(event), event,
+	)
+
+	listener, err := net.listen_tcp(net.Endpoint{address = net.IP4_Address{127, 0, 0, 1}, port = 0})
+	if err != nil {
+		return
+	}
+	defer net.close(listener)
+	ep, _ := net.bound_endpoint(listener)
+	url := fmt.tprintf("http://127.0.0.1:%d/v1/chat/completions", ep.port)
+
+	srv := TTFT_Server{listener = listener, response = response, count = 2 * TTFT_ITERS}
+	thr := thread.create_and_start_with_data(&srv, ttft_serve)
+	defer {
+		thread.join(thr)
+		thread.destroy(thr)
+	}
+
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	raw_req := "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+
+	full_total, raw_total: time.Duration
+	for _ in 0 ..< TTFT_ITERS {
+		// Caminho completo: http_post_stream até o primeiro on_chunk.
+		engine.request_arena_reset(&arena)
+		tr := First_Tracker{}
+		tr.t0 = time.tick_now()
+		engine.http_post_stream(alloc, url, nil, "{}", first_chunk_cb, &tr)
+		full_total += tr.first
+
+		// Socket cru: dial + send + primeiro recv.
+		t0 := time.tick_now()
+		sock, derr := net.dial_tcp(fmt.tprintf("127.0.0.1:%d", ep.port))
+		if derr == nil {
+			net.send_tcp(sock, transmute([]u8)raw_req)
+			buf: [4096]u8
+			net.recv_tcp(sock, buf[:])
+			raw_total += time.tick_since(t0)
+			net.close(sock)
+		}
+	}
+
+	full_us := f64(full_total) / TTFT_ITERS / 1e3
+	raw_us := f64(raw_total) / TTFT_ITERS / 1e3
+	fmt.printfln("Fase 4 — TTFT loopback: pipeline %.1f µs | socket cru %.1f µs | overhead %.1f µs (meta < 100 µs)",
+		full_us, raw_us, full_us - raw_us)
 }
 
 // Comparativo de serialização (Fase 3): bytes, tokens exatos (BPE do engine)

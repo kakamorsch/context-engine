@@ -4,14 +4,14 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1, 2 e 3 implementadas
+## Status: Fases 1, 2, 3 e 4 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
 | 1 | Arena por requisição, modelo de dados plano, tokenizador BPE | ✅ |
 | 2 | Motor de relevância BM25 + sliding window com âncora | ✅ |
 | 3 | Compactador de sintaxe (serialização TOON) | ✅ |
-| 4 | Despacho HTTP async + streaming passthrough | pendente |
+| 4 | Transporte HTTP/HTTPS + streaming SSE passthrough | ✅ |
 
 ## Componentes
 
@@ -47,6 +47,30 @@ enviado a LLMs, reduzindo latência e custo de tokens.
   Escape mínimo compartilhado (`write_escaped`): aspas só quando o valor tem
   vírgula, aspas, backslash ou caractere de controle.
 
+**Fase 4**
+- **`http_post_stream`** (`src/engine/http.odin`) — transporte HTTP/1.1 com
+  streaming por callback. Roteamento por esquema: `http://` via `core:net`
+  puro (endpoints locais: Ollama, vLLM), com de-chunking incremental
+  zero-copy sobre buffer único compactado na arena; `https://` delega ao
+  transporte TLS.
+- **Transporte TLS** (`src/engine/http_curl.odin`) — FFI direto com a libcurl
+  do sistema (bindings privados mínimos; `vendor:curl` assume libcurl linkada
+  contra mbedTLS no Linux, ausente em builds OpenSSL). Keep-alive/HTTP/2 e
+  DNS assíncrono ficam por conta da libcurl. Única exceção à regra
+  "apenas `core:*`".
+- **`SSE_Parser`** (`src/engine/sse.odin`) — parser SSE zero-copy: eventos
+  completos são processados como slices do chunk de rede; só o tail parcial
+  entre chunks vai para o carry (arena). Extração especializada de
+  `"content"` (sem parser JSON genérico por delta) com unescape inline,
+  incluindo `\uXXXX` e surrogate pairs. UTF-8 partido entre chunks é seguro
+  (delimitadores são ASCII). `[DONE]` sinaliza fim de stream.
+- **`stream_turn`** (`src/engine/stream.odin`) — orquestra o turno: serializa
+  o contexto em TOON dentro do envelope JSON chat-completions, faz passthrough
+  dos deltas via callback (TTFT mínimo) enquanto acumula o texto bruto na
+  arena e, no fim do stream, chama `push_message` — uma passagem de BPE +
+  `Term_Stats`, deixando o contexto pronto para o próximo turno.
+
+
 ## Decisão TOON vs TRON (medida no payload real)
 
 Tokens exatos via BPE do engine, 16 mensagens por ciclo:
@@ -65,8 +89,15 @@ curtos de chat. Serialização: 1,5–23µs por ciclo (meta < 50µs ✅).
 ## Uso
 
 ```sh
-odin test src/engine        # 20 testes (core:testing)
-odin run bench -o:speed     # benchmark de latência + comparativo de serialização
+odin test src/engine        # 38 testes (core:testing)
+odin run bench -o:speed     # benchmark de latência + serialização + streaming
+```
+
+Teste de integração HTTPS real (opcional, pulado por padrão):
+
+```sh
+CE_TEST_HTTPS=1 CE_TEST_URL=https://postman-echo.com/post odin test src/engine \
+  -define:ODIN_TEST_NAMES=engine.test_https_integracao_real
 ```
 
 ## Baseline de benchmark
@@ -90,12 +121,26 @@ Evolução do tokenizador: greedy via mapa de hashes (236ms) → trie plana
 (2,1ms) → tabelas diretas nos 2 primeiros níveis (1,6ms pesado). Evolução do
 TF por mensagem: smoothsort da stdlib (14,3µs/msg) → radix sort LSD (7,9µs/msg).
 
+Baseline da Fase 4 (mesma máquina, `-o:speed`):
+
+| Métrica | Medido | Meta |
+|---|---|---|
+| Parser SSE (stream 268KB em chunks de 4KB) | p50 ~370µs (~740 MB/s) | nunca ser gargalo de rede ✅ |
+| Atualização incremental pós-`[DONE]` (resposta 2KB) | p50 ~26µs | < 20µs (ver nota) |
+| Overhead de TTFT (pipeline − socket cru, loopback) | ~2µs | < 100µs ✅ |
+
+Nota: a meta de 20µs da atualização incremental assumia BPE de resposta
+típica < 10µs; nesta máquina o `encode` de 2KB custa ~17µs e o
+`term_stats_build` ~8µs (26µs total). Ainda assim é ~5% do orçamento de 1ms
+por ciclo. Reduzi-la exigiria trabalho no tokenizador (Fase 1), fora do
+escopo desta fase.
+
 ## Layout
 
 ```
 src/engine/   package engine (memory, context, tokenizer, relevance, window,
-              serialize + testes)
-bench/        benchmark do pipeline (Fases 1–3)
+              serialize, sse, http, http_curl, stream + testes)
+bench/        benchmark do pipeline (Fases 1–4)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/superpowers/plans/   planos de implementação por fase
 ```

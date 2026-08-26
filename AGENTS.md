@@ -12,7 +12,12 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   + sliding window com âncoras (`window.odin`).
 - **Fase 3 implementada**: serializers em `serialize.odin`. Formato escolhido:
   **TOON** (`serialize_toon`) — decisão medida no payload real (tabela no README).
-- Fase 4: não implementada.
+- **Fase 4 implementada**: transporte HTTP/HTTPS com streaming
+  (`http.odin` via `core:net` para `http://` local; `http_curl.odin` via FFI
+  direto com libcurl para `https://`), parser SSE zero-copy (`sse.odin`) e
+  orquestração do turno (`stream.odin`): TOON no envelope JSON
+  chat-completions, passthrough dos deltas via callback, e no fim do stream
+  `push_message` com o texto acumulado (uma passagem de BPE + Term_Stats).
 
 ## Regras de código (DOD)
 
@@ -28,7 +33,10 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   `scores`, `term_stats`) são paralelos — qualquer poda/reordenação deve movê-los
   juntos (ver `window_enforce`).
 - **Sem dependências externas**: apenas `core:*` da stdlib do Odin. Sem gerenciadores
-  de pacotes.
+  de pacotes. **Exceção (Fase 4)**: `http_curl.odin` faz FFI direto com a libcurl
+  do sistema (`foreign import "system:curl"`, bindings privados mínimos) para
+  TLS/HTTPS. NÃO usar `vendor:curl`: ele assume libcurl linkada contra mbedTLS
+  no Linux, quebrando o link em sistemas com libcurl OpenSSL.
 - **Sort**: não usar `slice.sort`/`sort_by` em caminho quente de volume — a stdlib
   usa smoothsort com chamada indireta por comparação. Para `[]u32` usar o radix
   sort LSD local em `relevance.odin`. `sort_by` é aceitável para N pequeno
@@ -38,15 +46,32 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
 - **Serialização**: todo serializer escreve em `strings.Builder` com o allocator da
   arena da requisição (zero heap fora dela). Escape centralizado em
   `write_escaped` (`serialize.odin`) — não inventar variantes por formato.
+- **Streaming SSE**: eventos completos são processados como slices do chunk de
+  rede; só o tail parcial entre chunks vai para o carry do `SSE_Parser` (arena).
+  Callbacks recebem slices válidos APENAS durante a chamada — quem retém, copia
+  (o acumulador de `stream.odin` usa `strings.Builder` da arena). Extração de
+  `"content"` é especializada (busca de substring + unescape mínimo); não
+  instanciar parser JSON genérico por delta.
 - Odin não tem closures: comparadores de sort não capturam variáveis — ordenar
-  structs autocontidas `{index, score}`.
+  structs autocontidas `{index, score}`. O mesmo vale para callbacks de
+  stream/FFI: sempre `proc(user: rawptr, ...)` com struct de estado autocontida.
+- **`defer` em Odin é por escopo de BLOCO, não de função**: um `defer` dentro de
+  um bloco `if` executa ao sair do bloco. Recursos FFI que precisam viver até o
+  fim da função (ex.: `curl_slist`) exigem `defer` em escopo de função — padrão:
+  `defer if x != nil { libera(x) }`.
+- Callbacks FFI (`proc "c"`) não têm `context` implícito: iniciar com
+  `context = runtime.default_context()` (import `base:runtime`; `core:runtime`
+  está deprecated).
 
 ## Comandos
 
 ```sh
 odin test src/engine        # testes (core:testing)
-odin run bench -o:speed     # benchmark: cenário típico (32KB, meta <1ms) e pesado (200KB, throughput)
+odin run bench -o:speed     # benchmark: típico (32KB, meta <1ms), pesado (200KB), streaming (Fase 4)
 ```
+
+Teste de integração HTTPS real é gated (pulado por padrão):
+`CE_TEST_HTTPS=1 CE_TEST_URL=<endpoint> odin test src/engine -define:ODIN_TEST_NAMES=engine.test_https_integracao_real`
 
 Ambos devem ser executados a partir da raiz do projeto (os caminhos em `data/` são
 relativos ao cwd). Baselines medidos estão no README.
@@ -55,8 +80,9 @@ relativos ao cwd). Baselines medidos estão no README.
 
 ```
 src/engine/   package engine: memory.odin, context.odin, tokenizer.odin,
-              relevance.odin, window.odin, serialize.odin + *_test.odin
-bench/        benchmark do pipeline (Fases 1–3; package main, importa ../src/engine)
+              relevance.odin, window.odin, serialize.odin, sse.odin,
+              http.odin, http_curl.odin, stream.odin + *_test.odin
+bench/        benchmark do pipeline (Fases 1–4; package main, importa ../src/engine)
 data/         vocab.bpe (cl100k_base, ~100k ranks), test_vocab.bpe (fixture de testes)
 docs/superpowers/plans/   planos de implementação por fase
 ```
