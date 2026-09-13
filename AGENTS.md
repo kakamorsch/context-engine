@@ -18,6 +18,14 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   orquestração do turno (`stream.odin`): TOON no envelope JSON
   chat-completions, passthrough dos deltas via callback, e no fim do stream
   `push_message` com o texto acumulado (uma passagem de BPE + Term_Stats).
+- **Fase 5 implementada**: Camada de entrada (servidor HTTP proxy drop-in
+  OpenAI-compatible em `server.odin` + CLI interativo em `main.odin`).
+  Parser de request head zero-copy, ingestão JSON na arena da requisição,
+  servidor TCP loopback, rotas `/health`, CORS, tratamento de erros,
+  escrita chunked SSE, pipeline interceptador completo (Chat_Context -> BM25 ->
+  window_enforce -> TOON -> upstream -> client SSE passthrough e non-streaming)
+  com headers de telemetria `X-Tokens-*`, e binário `context-engine` (`main.odin`)
+  suportando `serve` (daemon proxy) e `chat` (REPL interativo com telemetria).
 
 ## Regras de código (DOD)
 

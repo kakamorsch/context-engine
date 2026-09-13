@@ -4,7 +4,7 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1, 2, 3 e 4 implementadas
+## Status: Fases 1, 2, 3, 4 e 5 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -12,6 +12,7 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 | 2 | Motor de relevância BM25 + sliding window com âncora | ✅ |
 | 3 | Compactador de sintaxe (serialização TOON) | ✅ |
 | 4 | Transporte HTTP/HTTPS + streaming SSE passthrough | ✅ |
+| 5 | Camada de entrada (servidor HTTP proxy drop-in + CLI interativo) | ✅ |
 
 ## Componentes
 
@@ -70,6 +71,18 @@ enviado a LLMs, reduzindo latência e custo de tokens.
   arena e, no fim do stream, chama `push_message` — uma passagem de BPE +
   `Term_Stats`, deixando o contexto pronto para o próximo turno.
 
+**Fase 5**
+- **Servidor Proxy Drop-in** (`src/engine/server.odin`) — daemon HTTP/1.1
+  compatível com OpenAI escutando na porta `:8080` (rota `/v1/chat/completions`
+  e health check em `/health`). Intercepta a requisição, tokeniza e ranqueia por
+  BM25 na arena por requisição, poda excedentes com `window_enforce`, compacta
+  para TOON e despacha ao upstream (`UPSTREAM_URL`) com streaming passthrough
+  chunked zero-copy. Informa economia nos headers `X-Tokens-*`.
+- **CLI & REPL Interativo** (`main.odin`) — binário standalone `context-engine`
+  com os comandos `serve` (daemon proxy) e `chat` (REPL com terminal interativo
+  para testes rápidos, métricas de tokens em tempo real e comandos `/context`,
+  `/stats`, `/clear`, `/exit`).
+
 
 ## Decisão TOON vs TRON (medida no payload real)
 
@@ -88,8 +101,43 @@ curtos de chat. Serialização: 1,5–23µs por ciclo (meta < 50µs ✅).
 
 ## Uso
 
+### Compilação do executável
+
 ```sh
-odin test src/engine        # 38 testes (core:testing)
+odin build . -out:context-engine -o:speed
+```
+
+### Iniciar o Servidor Proxy Drop-in (OpenAI-compatible)
+
+```sh
+./context-engine serve -port 8080 -upstream http://localhost:11434/v1/chat/completions -budget 4096
+```
+
+Requisição de exemplo via cURL com streaming SSE:
+
+```sh
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "llama3",
+    "stream": true,
+    "messages": [
+      {"role": "system", "content": "Você é um assistente conciso."},
+      {"role": "user", "content": "Explique computação quântica em duas frases."}
+    ]
+  }'
+```
+
+### Modo CLI Interativo (REPL)
+
+```sh
+./context-engine chat -upstream http://localhost:11434/v1/chat/completions -model llama3 -budget 4096
+```
+
+### Testes e Benchmarks
+
+```sh
+odin test src/engine        # 42 testes (core:testing)
 odin run bench -o:speed     # benchmark de latência + serialização + streaming
 ```
 

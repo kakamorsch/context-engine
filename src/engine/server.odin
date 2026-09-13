@@ -1,0 +1,549 @@
+package engine
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem"
+import "core:net"
+import "core:strconv"
+import "core:strings"
+
+// ============================================================================
+// Fase 5 — Camada de Entrada: Servidor HTTP Proxy Drop-in
+// Ingestão de requisições OpenAI-compatible, arena por conexão e zero-copy.
+// ============================================================================
+
+HTTP_Method :: enum {
+	UNKNOWN,
+	GET,
+	POST,
+	OPTIONS,
+	HEAD,
+}
+
+HTTP_Request_Head :: struct {
+	method:         HTTP_Method,
+	path:           string,
+	version:        string,
+	host:           string,
+	authorization:  string,
+	content_type:   string,
+	content_length: int,
+	budget_header:  int, // X-Context-Budget (-1 se ausente)
+	is_chunked:     bool,
+}
+
+Chat_Message_Input :: struct {
+	role:    string,
+	content: string,
+}
+
+Chat_Completion_Request :: struct {
+	model:       string,
+	messages:    [dynamic]Chat_Message_Input,
+	stream:      bool,
+	temperature: Maybe(f32),
+	max_tokens:  Maybe(int),
+}
+
+Server_Request :: struct {
+	head: HTTP_Request_Head,
+	body: []u8,
+}
+
+Server_Config :: struct {
+	port:           int,
+	upstream_url:   string,
+	upstream_key:   string,
+	default_budget: int,
+	tokenizer:      ^Tokenizer,
+}
+
+// Faz parse da linha de requisição e headers HTTP/1.1 a partir de `header` (até \r\n\r\n).
+// Todas as strings retornadas são fatias zero-copy do buffer original.
+http_parse_request_head :: proc(header: string) -> (head: HTTP_Request_Head, ok: bool) {
+	head.content_length = -1
+	head.budget_header = -1
+	rest := header
+
+	// Linha de requisição: "METHOD PATH HTTP/1.1"
+	line := rest
+	if idx := strings.index_byte(rest, '\r'); idx >= 0 {
+		line = rest[:idx]
+		rest = rest[idx + 2:]
+	} else {
+		rest = ""
+	}
+
+	sp1 := strings.index_byte(line, ' ')
+	if sp1 < 0 {
+		return head, false
+	}
+	method_str := line[:sp1]
+	remainder := strings.trim_left_space(line[sp1 + 1:])
+	sp2 := strings.index_byte(remainder, ' ')
+	if sp2 < 0 {
+		head.path = remainder
+		head.version = "HTTP/1.1"
+	} else {
+		head.path = remainder[:sp2]
+		head.version = strings.trim_space(remainder[sp2 + 1:])
+	}
+
+	switch method_str {
+	case "GET":
+		head.method = .GET
+	case "POST":
+		head.method = .POST
+	case "OPTIONS":
+		head.method = .OPTIONS
+	case "HEAD":
+		head.method = .HEAD
+	case:
+		head.method = .UNKNOWN
+	}
+
+	// Parsing dos headers
+	for len(rest) > 0 {
+		hline := rest
+		if idx := strings.index_byte(rest, '\r'); idx >= 0 {
+			hline = rest[:idx]
+			rest = rest[idx + 2:]
+		} else {
+			hline = rest
+			rest = ""
+		}
+		if len(hline) == 0 {
+			continue
+		}
+		colon := strings.index_byte(hline, ':')
+		if colon < 0 {
+			continue
+		}
+		hname := strings.trim_space(hline[:colon])
+		hval := strings.trim_space(hline[colon + 1:])
+
+		if strings.equal_fold(hname, "host") {
+			head.host = hval
+		} else if strings.equal_fold(hname, "authorization") {
+			head.authorization = hval
+		} else if strings.equal_fold(hname, "content-type") {
+			head.content_type = hval
+		} else if strings.equal_fold(hname, "content-length") {
+			if cl, cl_ok := strconv.parse_int(hval); cl_ok {
+				head.content_length = cl
+			}
+		} else if strings.equal_fold(hname, "x-context-budget") {
+			if b, b_ok := strconv.parse_int(hval); b_ok {
+				head.budget_header = b
+			}
+		} else if strings.equal_fold(hname, "transfer-encoding") {
+			if strings.contains(strings.to_lower(hval, context.temp_allocator), "chunked") {
+				head.is_chunked = true
+			}
+		}
+	}
+
+	return head, true
+}
+
+// Deserializa o corpo JSON de uma requisição de chat completion utilizando o allocator da arena.
+parse_chat_completion_request :: proc(body: []u8, allocator: mem.Allocator) -> (req: Chat_Completion_Request, ok: bool) {
+	err := json.unmarshal(body, &req, allocator = allocator)
+	if err != nil {
+		return req, false
+	}
+	return req, true
+}
+
+// Escreve resposta HTTP simples com status, headers e corpo
+http_write_response :: proc(
+	socket: net.TCP_Socket,
+	status_code: int,
+	status_text: string,
+	content_type: string,
+	body: string,
+	extra_headers: []string = nil,
+) -> bool {
+	buf: [2048]u8
+	b := strings.builder_from_bytes(buf[:])
+	fmt.sbprintf(&b, "HTTP/1.1 %d %s\r\n", status_code, status_text)
+	if content_type != "" {
+		fmt.sbprintf(&b, "Content-Type: %s\r\n", content_type)
+	}
+	fmt.sbprintf(&b, "Content-Length: %d\r\n", len(body))
+	strings.write_string(&b, "Connection: close\r\n")
+	for h in extra_headers {
+		fmt.sbprintf(&b, "%s\r\n", h)
+	}
+	strings.write_string(&b, "\r\n")
+	if len(body) > 0 {
+		strings.write_string(&b, body)
+	}
+	raw := strings.to_string(b)
+	_, err := net.send_tcp(socket, transmute([]u8)raw)
+	return err == nil
+}
+
+// Escreve os cabeçalhos de streaming SSE com Transfer-Encoding: chunked
+http_write_sse_headers :: proc(socket: net.TCP_Socket, extra_headers: []string = nil) -> bool {
+	buf: [2048]u8
+	b := strings.builder_from_bytes(buf[:])
+	strings.write_string(&b, "HTTP/1.1 200 OK\r\n")
+	strings.write_string(&b, "Content-Type: text/event-stream\r\n")
+	strings.write_string(&b, "Cache-Control: no-cache\r\n")
+	strings.write_string(&b, "Connection: close\r\n")
+	strings.write_string(&b, "Transfer-Encoding: chunked\r\n")
+	for h in extra_headers {
+		fmt.sbprintf(&b, "%s\r\n", h)
+	}
+	strings.write_string(&b, "\r\n")
+	raw := strings.to_string(b)
+	_, err := net.send_tcp(socket, transmute([]u8)raw)
+	return err == nil
+}
+
+// Escreve um chunk no socket no formato HTTP/1.1 chunked: <hex_len>\r\n<data>\r\n
+http_write_chunk :: proc(socket: net.TCP_Socket, data: []u8) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	header_buf: [32]u8
+	header_str := fmt.bprintf(header_buf[:], "%x\r\n", len(data))
+	if _, err := net.send_tcp(socket, transmute([]u8)header_str); err != nil {
+		return false
+	}
+	if _, err := net.send_tcp(socket, data); err != nil {
+		return false
+	}
+	_, err := net.send_tcp(socket, transmute([]u8)string("\r\n"))
+	return err == nil
+}
+
+// Finaliza a transferência chunked com 0\r\n\r\n
+http_write_chunk_end :: proc(socket: net.TCP_Socket) -> bool {
+	_, err := net.send_tcp(socket, transmute([]u8)string("0\r\n\r\n"))
+	return err == nil
+}
+
+// Lê a requisição HTTP completa do socket utilizando a arena
+server_read_request :: proc(socket: net.TCP_Socket, arena_alloc: mem.Allocator) -> (req: Server_Request, ok: bool) {
+	buf := make([]u8, 64 * 1024, arena_alloc)
+	length := 0
+
+	header_end := -1
+	for {
+		if idx := strings.index(string(buf[:length]), "\r\n\r\n"); idx >= 0 {
+			header_end = idx
+			break
+		}
+		if length == len(buf) {
+			return req, false // cabeçalho maior que o buffer inicial
+		}
+		n, err := net.recv_tcp(socket, buf[length:])
+		if err != nil || n == 0 {
+			return req, false
+		}
+		length += n
+	}
+
+	header_str := string(buf[:header_end + 4])
+	head, h_ok := http_parse_request_head(header_str)
+	if !h_ok {
+		return req, false
+	}
+	req.head = head
+
+	body_start := header_end + 4
+	already_read_body := length - body_start
+
+	if head.content_length > 0 {
+		total_needed := head.content_length
+		if total_needed > len(buf) - body_start {
+			new_buf := make([]u8, total_needed, arena_alloc)
+			copy(new_buf[:already_read_body], buf[body_start:length])
+			curr := already_read_body
+			for curr < total_needed {
+				n, err := net.recv_tcp(socket, new_buf[curr:total_needed])
+				if err != nil || n == 0 {
+					return req, false
+				}
+				curr += n
+			}
+			req.body = new_buf
+		} else {
+			curr := length
+			target := body_start + total_needed
+			for curr < target {
+				n, err := net.recv_tcp(socket, buf[curr:target])
+				if err != nil || n == 0 {
+					return req, false
+				}
+				curr += n
+			}
+			req.body = buf[body_start:target]
+		}
+	} else {
+		req.body = nil
+	}
+
+	return req, true
+}
+
+// Trata uma conexão cliente aceita pelo servidor proxy
+server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
+	arena: Request_Arena
+	if request_arena_init(&arena) != nil {
+		net.close(socket)
+		return
+	}
+	defer {
+		request_arena_destroy(&arena)
+		net.close(socket)
+	}
+	alloc := request_arena_allocator(&arena)
+
+	req, ok := server_read_request(socket, alloc)
+	if !ok {
+		http_write_response(socket, 400, "Bad Request", "application/json", `{"error":"bad_request"}`)
+		return
+	}
+
+	// OPTIONS (CORS preflight)
+	if req.head.method == .OPTIONS {
+		cors := []string{
+			"Access-Control-Allow-Origin: *",
+			"Access-Control-Allow-Methods: POST, GET, OPTIONS",
+			"Access-Control-Allow-Headers: *",
+		}
+		http_write_response(socket, 204, "No Content", "text/plain", "", cors)
+		return
+	}
+
+	// GET /health ou GET /
+	if req.head.method == .GET && (req.head.path == "/health" || req.head.path == "/") {
+		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.0"}`)
+		return
+	}
+
+	// Validar rota
+	if req.head.path != "/v1/chat/completions" {
+		http_write_response(socket, 404, "Not Found", "application/json", `{"error":"not_found"}`)
+		return
+	}
+
+	if req.head.method != .POST {
+		http_write_response(socket, 405, "Method Not Allowed", "application/json", `{"error":"method_not_allowed"}`)
+		return
+	}
+
+	server_handle_chat_completions(socket, &req, cfg, alloc)
+}
+
+// Contexto do callback do stream upstream -> cliente
+Proxy_Stream_Context :: struct {
+	client_socket:   net.TCP_Socket,
+	headers_written: bool,
+	telemetry:       []string,
+	error_builder:   strings.Builder,
+	is_stream_req:   bool,
+	parser:          SSE_Parser,
+	accum_text:      strings.Builder,
+}
+
+proxy_stream_callback :: proc(user: rawptr, chunk: []u8) {
+	ctx := cast(^Proxy_Stream_Context)user
+	if ctx.is_stream_req {
+		if !ctx.headers_written {
+			chunk_str := string(chunk)
+			trimmed := strings.trim_left_space(chunk_str)
+			if strings.has_prefix(trimmed, "data:") || strings.has_prefix(trimmed, ":") {
+				http_write_sse_headers(ctx.client_socket, ctx.telemetry)
+				ctx.headers_written = true
+				http_write_chunk(ctx.client_socket, chunk)
+			} else {
+				strings.write_bytes(&ctx.error_builder, chunk)
+			}
+		} else {
+			http_write_chunk(ctx.client_socket, chunk)
+		}
+	} else {
+		sse_parser_feed(&ctx.parser, chunk, proc(data: rawptr, text: string) {
+			pctx := cast(^Proxy_Stream_Context)data
+			strings.write_string(&pctx.accum_text, text)
+		}, ctx)
+	}
+}
+
+// Processa requisições de chat completions através do pipeline Context Engine
+server_handle_chat_completions :: proc(
+	socket: net.TCP_Socket,
+	req: ^Server_Request,
+	cfg: ^Server_Config,
+	alloc: mem.Allocator,
+) {
+	if cfg.tokenizer == nil {
+		http_write_response(socket, 500, "Internal Server Error", "application/json", `{"error":"tokenizer_not_initialized"}`)
+		return
+	}
+
+	chat_req, parse_ok := parse_chat_completion_request(req.body, alloc)
+	if !parse_ok {
+		http_write_response(socket, 400, "Bad Request", "application/json", `{"error":"invalid_json"}`)
+		return
+	}
+
+	if len(chat_req.messages) == 0 {
+		http_write_response(socket, 400, "Bad Request", "application/json", `{"error":"no_messages_provided"}`)
+		return
+	}
+
+	// 1. Orçamento de tokens
+	budget: u32 = 4096
+	if req.head.budget_header > 0 {
+		budget = u32(req.head.budget_header)
+	} else if cfg.default_budget > 0 {
+		budget = u32(cfg.default_budget)
+	}
+
+	// 2. Ingestão no Chat_Context
+	ctx := chat_context_init(alloc, len(chat_req.messages))
+	for m in chat_req.messages {
+		push_message(&ctx, cfg.tokenizer, m.role, m.content)
+	}
+	tokens_original := total_tokens(&ctx)
+
+	// 3. Relevância BM25 + Janela com Âncoras
+	pruned := 0
+	if len(ctx.messages) > 1 {
+		rank_messages(&ctx, len(ctx.messages) - 1, alloc)
+		pruned = window_enforce(&ctx, budget, alloc)
+	}
+	tokens_after_prune := total_tokens(&ctx)
+	tokens_pruned := tokens_original - tokens_after_prune
+
+	// 4. Compactador TOON
+	toon_payload := serialize_toon(&ctx, alloc)
+	tokens_toon := count_tokens(cfg.tokenizer, toon_payload)
+	tokens_saved := int(tokens_original) - int(tokens_toon)
+	if tokens_saved < 0 {
+		tokens_saved = 0
+	}
+
+	// 5. Telemetria nos headers
+	telemetry := make([dynamic]string, 0, 5, alloc)
+	append(&telemetry, fmt.tprintf("X-Tokens-Original: %d", tokens_original))
+	append(&telemetry, fmt.tprintf("X-Tokens-Pruned: %d", tokens_pruned))
+	append(&telemetry, fmt.tprintf("X-Tokens-TOON: %d", tokens_toon))
+	append(&telemetry, fmt.tprintf("X-Tokens-Saved: %d", tokens_saved))
+	if tokens_original > 0 {
+		pct := f32(tokens_saved) / f32(tokens_original) * 100.0
+		append(&telemetry, fmt.tprintf("X-Tokens-Saved-Percent: %.1f%%", pct))
+	}
+
+	// 6. Upstream payload
+	upstream_b := strings.builder_make(alloc)
+	strings.write_string(&upstream_b, `{"model":`)
+	write_escaped(&upstream_b, chat_req.model, true)
+	strings.write_string(&upstream_b, `,"stream":true,"messages":[{"role":"user","content":`)
+	write_escaped(&upstream_b, toon_payload, true)
+	strings.write_string(&upstream_b, `}]`)
+	if t, t_ok := chat_req.temperature.?; t_ok {
+		fmt.sbprintf(&upstream_b, `,"temperature":%f`, t)
+	}
+	if mt, mt_ok := chat_req.max_tokens.?; mt_ok {
+		fmt.sbprintf(&upstream_b, `,"max_tokens":%d`, mt)
+	}
+	strings.write_byte(&upstream_b, '}')
+
+	upstream_body := strings.to_string(upstream_b)
+
+	// Headers upstream
+	upstream_headers := make([dynamic]string, 0, 2, alloc)
+	append(&upstream_headers, "Content-Type: application/json")
+	if req.head.authorization != "" {
+		append(&upstream_headers, req.head.authorization)
+	} else if cfg.upstream_key != "" {
+		append(&upstream_headers, strings.concatenate({"Authorization: Bearer ", cfg.upstream_key}, alloc))
+	}
+
+	upstream_url := cfg.upstream_url
+	if upstream_url == "" {
+		upstream_url = "http://localhost:11434/v1/chat/completions"
+	}
+
+	// 7. Dispatch upstream
+	stream_ctx := Proxy_Stream_Context{
+		client_socket = socket,
+		telemetry     = telemetry[:],
+		error_builder = strings.builder_make(alloc),
+		is_stream_req = chat_req.stream,
+		parser        = sse_parser_init(alloc),
+		accum_text    = strings.builder_make(alloc),
+	}
+
+	status, ok := http_post_stream(
+		alloc,
+		upstream_url,
+		upstream_headers[:],
+		upstream_body,
+		proxy_stream_callback,
+		&stream_ctx,
+	)
+
+	if chat_req.stream {
+		if stream_ctx.headers_written {
+			http_write_chunk_end(socket)
+		} else {
+			err_body := strings.to_string(stream_ctx.error_builder)
+			if len(err_body) == 0 {
+				err_body = `{"error":"upstream_request_failed"}`
+			}
+			resp_status := (status != 0) ? status : 502
+			http_write_response(socket, resp_status, "Upstream Error", "application/json", err_body)
+		}
+	} else {
+		if ok && status >= 200 && status < 300 {
+			resp_text := strings.to_string(stream_ctx.accum_text)
+			resp_b := strings.builder_make(alloc)
+			strings.write_string(&resp_b, `{"id":"chatcmpl-ce","object":"chat.completion","model":`)
+			write_escaped(&resp_b, chat_req.model, true)
+			strings.write_string(&resp_b, `,"choices":[{"index":0,"message":{"role":"assistant","content":`)
+			write_escaped(&resp_b, resp_text, true)
+			strings.write_string(&resp_b, `},"finish_reason":"stop"}]}`)
+			http_write_response(socket, 200, "OK", "application/json", strings.to_string(resp_b), telemetry[:])
+		} else {
+			err_body := strings.to_string(stream_ctx.error_builder)
+			if len(err_body) == 0 {
+				err_body = `{"error":"upstream_request_failed"}`
+			}
+			resp_status := (status != 0) ? status : 502
+			http_write_response(socket, resp_status, "Upstream Error", "application/json", err_body)
+		}
+	}
+}
+
+// Inicia o listener TCP na porta configurada e atende requisições em loop.
+// Se running != nil, continuará executando enquanto running^ == true.
+server_listen_and_serve :: proc(cfg: ^Server_Config, running: ^bool = nil) -> net.Network_Error {
+	endpoint := net.Endpoint{
+		address = net.IP4_Address{0, 0, 0, 0},
+		port    = cfg.port,
+	}
+	listener, err := net.listen_tcp(endpoint)
+	if err != nil {
+		return err
+	}
+	defer net.close(listener)
+
+	for running == nil || running^ {
+		client, _, aerr := net.accept_tcp(listener)
+		if aerr != nil {
+			if running != nil && !running^ {
+				break
+			}
+			continue
+		}
+		server_handle_connection(client, cfg)
+	}
+	return nil
+}
