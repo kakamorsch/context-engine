@@ -73,7 +73,7 @@ bm25_idf :: proc(n_docs, df: int) -> f32 {
 // |termos únicos da query| × N buscas binárias — os TF por mensagem já estão
 // cacheados desde a entrada de cada mensagem.
 rank_messages :: proc(ctx: ^Chat_Context, query_index: int, allocator: mem.Allocator,
-	alpha := RECENCY_ALPHA, lambda := RECENCY_LAMBDA) {
+	alpha := RECENCY_ALPHA, lambda := RECENCY_LAMBDA, tool_lambda := RECENCY_LAMBDA) {
 	n := len(ctx.messages)
 	if n == 0 {
 		return
@@ -124,8 +124,9 @@ rank_messages :: proc(ctx: ^Chat_Context, query_index: int, allocator: mem.Alloc
 			norm = raw[i] / max_score
 		}
 		dt := f32(n - 1 - i)
+		eff_lambda := (ctx.messages[i].role == "tool") ? tool_lambda : lambda
 		ctx.scores[i].statistical_score = norm
-		ctx.scores[i].recency_weight = math.exp(-lambda * dt)
+		ctx.scores[i].recency_weight = math.exp(-eff_lambda * dt)
 	}
 }
 

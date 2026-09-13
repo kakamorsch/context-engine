@@ -4,7 +4,7 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1, 2, 3, 4 e 5 implementadas
+## Status: Fases 1, 2, 3, 4, 5 e 6 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -13,6 +13,7 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 | 3 | Compactador de sintaxe (serialização TOON) | ✅ |
 | 4 | Transporte HTTP/HTTPS + streaming SSE passthrough | ✅ |
 | 5 | Camada de entrada (servidor HTTP proxy drop-in + CLI interativo) | ✅ |
+| 6 | Otimização de contexto agêntico & integração Hermes Agent (ReAct) | ✅ |
 
 ## Componentes
 
@@ -83,6 +84,30 @@ enviado a LLMs, reduzindo latência e custo de tokens.
   para testes rápidos, métricas de tokens em tempo real e comandos `/context`,
   `/stats`, `/clear`, `/exit`).
 
+**Fase 6**
+- **Ingestão Agêntica & Preservação de Tools** (`src/engine/context.odin`, `server.odin`) —
+  suporte nativo a mensagens `role: "tool"`, `tool_call_id`, `name` e blocos de `tool_calls`.
+  Extração zero-copy de alta fidelidade do array raiz `tools: [...]` do payload JSON
+  bruto para preservar schemas de ferramentas upstream sem corrupção ou re-ordenação.
+- **Poda Atômica em Pares (`atomic_tool_pairing`)** (`src/engine/window.odin`) —
+  agrupa chamadas de ferramentas de `assistant` aos seus respectivos resultados `tool`.
+  Se o orçamento for excedido, o par é podado conjuntamente (ou ancorado conjuntamente
+  se fizer parte do turno ativo), eliminando por completo erros 400 por chamadas órfãs.
+- **Truncamento Head/Tail de Saídas de Ferramentas** (`src/engine/window.odin`) —
+  procedimento `truncate_tool_output` que mantém início e final de respostas gigantes
+  (logs, dumps, JSONs brutos) com marcador central indicativo, evitando contexto inflado.
+- **Decaimento Temporal Acelerado para Ferramentas** (`src/engine/relevance.odin`) —
+  parâmetro `tool_lambda` (padrão 0.35) em `rank_messages` aplicando decaimento
+  exponencial acelerado a saídas intermediárias de ferramentas antigas, favorecendo
+  o raciocínio atual do agente.
+- **Serialização TOON Agêntica & Modo Híbrido** (`src/engine/serialize.odin`, `server.odin`) —
+  `serialize_toon_agent` separa o histórico conversacional da tabela `tools_history[K]{id,name,output}`.
+  No proxy, turnos passados usam TOON compacto enquanto os últimos 2 turnos mantêm JSON nativo
+  com chamadas de função explícitas.
+- **Perfil Hermes Agent (`-mode agent`) & Target ARM64** (`main.odin`) —
+  suporte ao perfil agêntico via CLI (`-mode agent`, `-max-tool-tokens`, `-tool-decay`) ou variáveis
+  de ambiente (`CE_MODE=agent`), com compilação testada e compatível com `linux_arm64`.
+
 
 ## Decisão TOON vs TRON (medida no payload real)
 
@@ -128,6 +153,24 @@ curl -N http://localhost:8080/v1/chat/completions \
   }'
 ```
 
+### Modo Agêntico (Hermes Agent / Loops ReAct)
+
+Para rodar com suporte a loop de ferramentas autônomo (evitando explosão de contexto por saídas de ferramentas, garantindo integridade de pares atômicos `tool_calls` <-> `tool` e preservando schemas raiz de `tools`):
+
+```sh
+# Via flags CLI
+./context-engine serve -mode agent -port 8080 -upstream http://localhost:11434/v1/chat/completions -budget 8192
+
+# Ou via variáveis de ambiente para containers/deployments
+CE_MODE=agent PORT=8080 UPSTREAM_URL=https://api.openai.com/v1/chat/completions OPENAI_API_KEY=sk-... ./context-engine
+```
+
+No modo `agent`:
+- `max_tool_output_tokens` padrão: 1024 tokens (configurável via `-max-tool-tokens`).
+- `tool_recency_decay` padrão: 0.35 (configurável via `-tool-decay`).
+- `atomic_tool_pairing` ativado automaticamente: elimina erros 400 da OpenAI/Anthropic/vLLM por chamadas órfãs.
+- O histórico antigo é compactado em formato tabular TOON `tools_history[K]{id,name,output}` enquanto os últimos 2 turnos ativos mantêm formato JSON nativo de tool calling.
+
 ### Modo CLI Interativo (REPL)
 
 ```sh
@@ -137,7 +180,7 @@ curl -N http://localhost:8080/v1/chat/completions \
 ### Testes e Benchmarks
 
 ```sh
-odin test src/engine        # 42 testes (core:testing)
+odin test src/engine        # 50 testes (core:testing)
 odin run bench -o:speed     # benchmark de latência + serialização + streaming
 ```
 

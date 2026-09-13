@@ -1,13 +1,28 @@
 package engine
 
 import "core:mem"
+import "core:strings"
+
+Tool_Call_Function :: struct {
+	name:      string,
+	arguments: string,
+}
+
+Tool_Call :: struct {
+	id:       string,
+	type:     string,
+	function: Tool_Call_Function,
+}
 
 // Message representa uma mensagem individual no histórico, de forma plana.
-// `role` e `content` são slices zero-copy: apontam para strings estáticas
-// ou para buffers que vivem na arena da requisição. Nunca são copiados.
+// `role`, `content`, `name` e `tool_call_id` são slices zero-copy: apontam para
+// buffers que vivem na arena da requisição ou strings estáticas.
 Message :: struct {
-	role:    string,
-	content: string,
+	role:         string,
+	content:      string,
+	name:         string,
+	tool_call_id: string,
+	tool_calls:   []Tool_Call,
 }
 
 // Message_Score guarda as estatísticas de peso de uma mensagem na janela
@@ -44,10 +59,35 @@ chat_context_init :: proc(allocator: mem.Allocator, capacity_hint := 16) -> Chat
 // armazenados como slices do buffer original — o chamador garante que eles
 // vivem na arena da requisição ou são strings estáticas.
 // Tokeniza UMA vez: os ids alimentam o token_count e o Term_Stats cacheado.
-push_message :: proc(ctx: ^Chat_Context, tok: ^Tokenizer, role, content: string) {
+push_message :: proc(
+	ctx: ^Chat_Context,
+	tok: ^Tokenizer,
+	role, content: string,
+	tool_call_id: string = "",
+	name: string = "",
+	tool_calls: []Tool_Call = nil,
+) {
 	alloc := ctx.messages.allocator
-	tokens := encode(tok, content, alloc)
-	append(&ctx.messages, Message{role = role, content = content})
+	effective_content := content
+	if len(effective_content) == 0 && len(tool_calls) > 0 {
+		b := strings.builder_make(alloc)
+		for tc in tool_calls {
+			strings.write_string(&b, tc.function.name)
+			strings.write_byte(&b, ' ')
+			strings.write_string(&b, tc.function.arguments)
+			strings.write_byte(&b, ' ')
+		}
+		effective_content = strings.to_string(b)
+	}
+
+	tokens := encode(tok, effective_content, alloc)
+	append(&ctx.messages, Message{
+		role         = role,
+		content      = content,
+		name         = name,
+		tool_call_id = tool_call_id,
+		tool_calls   = tool_calls,
+	})
 	append(&ctx.scores, Message_Score{
 		msg_index         = len(ctx.messages) - 1,
 		statistical_score = 0,
@@ -58,8 +98,20 @@ push_message :: proc(ctx: ^Chat_Context, tok: ^Tokenizer, role, content: string)
 }
 
 // Variante sem tokenização para testes/ingestão de conteúdo já processado.
-push_message_raw :: proc(ctx: ^Chat_Context, role, content: string) {
-	append(&ctx.messages, Message{role = role, content = content})
+push_message_raw :: proc(
+	ctx: ^Chat_Context,
+	role, content: string,
+	tool_call_id: string = "",
+	name: string = "",
+	tool_calls: []Tool_Call = nil,
+) {
+	append(&ctx.messages, Message{
+		role         = role,
+		content      = content,
+		name         = name,
+		tool_call_id = tool_call_id,
+		tool_calls   = tool_calls,
+	})
 	append(&ctx.scores, Message_Score{msg_index = len(ctx.messages) - 1})
 	append(&ctx.term_stats, Term_Stats{})
 }

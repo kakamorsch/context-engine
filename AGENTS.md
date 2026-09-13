@@ -26,6 +26,18 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   window_enforce -> TOON -> upstream -> client SSE passthrough e non-streaming)
   com headers de telemetria `X-Tokens-*`, e binário `context-engine` (`main.odin`)
   suportando `serve` (daemon proxy) e `chat` (REPL interativo com telemetria).
+- **Fase 6 implementada**: Otimização de contexto agêntico & integração Hermes Agent
+  (ReAct loops). Ingestão e modelo de dados plano com metadados agênticos (`role: "tool"`,
+  `tool_call_id`, `name`, `tool_calls: []Tool_Call`), preservação zero-copy de alta
+  fidelidade do bloco raiz `tools: [...]` (`extract_json_field_raw`), truncamento
+  in-place de ferramentas com preservação head/tail (`truncate_tool_output`), decaimento
+  temporal acelerado para tools em `rank_messages` ($\lambda_{\text{tool}} = 0.35$),
+  poda atômica em pares (`atomic_tool_pairing`) em `window_enforce` garantindo zero orfandade
+  de IDs e eliminando erros 400 da upstream API, serialização agêntica TOON
+  (`serialize_toon_agent` com `tools_history[K]{id,name,output}`), serialização
+  nativa para mensagens ativas (`write_native_message_json`), perfil `-mode agent`
+  e cross-compilação limpa para `linux_arm64`. Simulação ReAct de 10 turnos com
+  overhead de poda e ranking sub-milissegundo (< 500µs).
 
 ## Regras de código (DOD)
 

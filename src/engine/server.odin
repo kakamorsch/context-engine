@@ -33,8 +33,11 @@ HTTP_Request_Head :: struct {
 }
 
 Chat_Message_Input :: struct {
-	role:    string,
-	content: string,
+	role:         string,
+	content:      string,
+	name:         string,
+	tool_call_id: string,
+	tool_calls:   [dynamic]Tool_Call,
 }
 
 Chat_Completion_Request :: struct {
@@ -51,11 +54,15 @@ Server_Request :: struct {
 }
 
 Server_Config :: struct {
-	port:           int,
-	upstream_url:   string,
-	upstream_key:   string,
-	default_budget: int,
-	tokenizer:      ^Tokenizer,
+	port:                   int,
+	upstream_url:           string,
+	upstream_key:           string,
+	default_budget:         int,
+	tokenizer:              ^Tokenizer,
+	mode:                   string, // "chat" ou "agent"
+	max_tool_output_tokens: int,    // default 1024 no modo agent
+	tool_recency_decay:     f32,    // default 0.35 no modo agent
+	atomic_tool_pairing:    bool,   // default true no modo agent
 }
 
 // Faz parse da linha de requisição e headers HTTP/1.1 a partir de `header` (até \r\n\r\n).
@@ -153,6 +160,66 @@ parse_chat_completion_request :: proc(body: []u8, allocator: mem.Allocator) -> (
 		return req, false
 	}
 	return req, true
+}
+
+// Localiza o valor bruto de um campo (objeto ou array) no JSON sem deserializá-lo.
+// Retorna a fatia exata (ex: "[{...}]" ou "{...}"). Zero-copy.
+extract_json_field_raw :: proc(json_str: string, field_name: string) -> string {
+	target := strings.concatenate({"\"", field_name, "\""}, context.temp_allocator)
+	idx := strings.index(json_str, target)
+	if idx < 0 {
+		return ""
+	}
+
+	rest := json_str[idx + len(target):]
+	colon := strings.index_byte(rest, ':')
+	if colon < 0 {
+		return ""
+	}
+
+	val_part := strings.trim_left_space(rest[colon + 1:])
+	if len(val_part) == 0 {
+		return ""
+	}
+
+	open_char := val_part[0]
+	close_char: u8 = 0
+	if open_char == '[' {
+		close_char = ']'
+	} else if open_char == '{' {
+		close_char = '}'
+	} else {
+		return ""
+	}
+
+	depth := 0
+	in_string := false
+	escaped := false
+
+	for i in 0 ..< len(val_part) {
+		c := val_part[i]
+		if in_string {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				in_string = false
+			}
+		} else {
+			if c == '"' {
+				in_string = true
+			} else if c == open_char {
+				depth += 1
+			} else if c == close_char {
+				depth -= 1
+				if depth == 0 {
+					return val_part[:i + 1]
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Escreve resposta HTTP simples com status, headers e corpo
@@ -397,6 +464,20 @@ server_handle_chat_completions :: proc(
 		return
 	}
 
+	is_agent_mode := (cfg.mode == "agent")
+
+	max_tool_tokens := cfg.max_tool_output_tokens
+	if max_tool_tokens == 0 && is_agent_mode {
+		max_tool_tokens = 1024
+	}
+
+	tool_lambda := cfg.tool_recency_decay
+	if tool_lambda == 0 {
+		tool_lambda = is_agent_mode ? f32(0.35) : RECENCY_LAMBDA
+	}
+
+	atomic_pairing := cfg.atomic_tool_pairing || is_agent_mode
+
 	// 1. Orçamento de tokens
 	budget: u32 = 4096
 	if req.head.budget_header > 0 {
@@ -405,24 +486,38 @@ server_handle_chat_completions :: proc(
 		budget = u32(cfg.default_budget)
 	}
 
-	// 2. Ingestão no Chat_Context
+	// 2. Ingestão no Chat_Context (com truncamento de saídas gigantes se configurado)
 	ctx := chat_context_init(alloc, len(chat_req.messages))
 	for m in chat_req.messages {
-		push_message(&ctx, cfg.tokenizer, m.role, m.content)
+		tc_slice: []Tool_Call = nil
+		if len(m.tool_calls) > 0 {
+			tc_slice = m.tool_calls[:]
+		}
+		content := m.content
+		if m.role == "tool" && max_tool_tokens > 0 {
+			content = truncate_tool_output(content, max_tool_tokens, cfg.tokenizer, alloc)
+		}
+		push_message(&ctx, cfg.tokenizer, m.role, content, m.tool_call_id, m.name, tc_slice)
 	}
 	tokens_original := total_tokens(&ctx)
 
-	// 3. Relevância BM25 + Janela com Âncoras
+	// 3. Relevância BM25 + Janela com Âncoras e Poda Atômica
 	pruned := 0
 	if len(ctx.messages) > 1 {
-		rank_messages(&ctx, len(ctx.messages) - 1, alloc)
-		pruned = window_enforce(&ctx, budget, alloc)
+		rank_messages(&ctx, len(ctx.messages) - 1, alloc, tool_lambda = tool_lambda)
+		pruned = window_enforce(&ctx, budget, alloc, atomic_tool_pairing = atomic_pairing)
 	}
 	tokens_after_prune := total_tokens(&ctx)
 	tokens_pruned := tokens_original - tokens_after_prune
 
 	// 4. Compactador TOON
-	toon_payload := serialize_toon(&ctx, alloc)
+	tools_raw := extract_json_field_raw(string(req.body), "tools")
+	toon_payload: string
+	if is_agent_mode {
+		toon_payload = serialize_toon_agent(&ctx, alloc)
+	} else {
+		toon_payload = serialize_toon(&ctx, alloc)
+	}
 	tokens_toon := count_tokens(cfg.tokenizer, toon_payload)
 	tokens_saved := int(tokens_original) - int(tokens_toon)
 	if tokens_saved < 0 {
@@ -440,13 +535,33 @@ server_handle_chat_completions :: proc(
 		append(&telemetry, fmt.tprintf("X-Tokens-Saved-Percent: %.1f%%", pct))
 	}
 
-	// 6. Upstream payload
+	// 6. Upstream payload com suporte a histórico TOON + últimos 2 turnos nativos em modo agent
 	upstream_b := strings.builder_make(alloc)
 	strings.write_string(&upstream_b, `{"model":`)
 	write_escaped(&upstream_b, chat_req.model, true)
-	strings.write_string(&upstream_b, `,"stream":true,"messages":[{"role":"user","content":`)
-	write_escaped(&upstream_b, toon_payload, true)
-	strings.write_string(&upstream_b, `}]`)
+	strings.write_string(&upstream_b, `,"stream":true,"messages":[`)
+
+	if is_agent_mode && len(tools_raw) > 0 && len(ctx.messages) > 2 {
+		// Modo agêntico híbrido: histórico anterior em TOON + últimos 2 turnos nativos
+		history_count := len(ctx.messages) - 2
+		toon_history := serialize_toon_agent(ctx.messages[:history_count], alloc)
+		strings.write_string(&upstream_b, `{"role":"user","content":`)
+		write_escaped(&upstream_b, toon_history, true)
+		strings.write_string(&upstream_b, `},`)
+		write_native_message_json(&upstream_b, &ctx.messages[history_count])
+		strings.write_byte(&upstream_b, ',')
+		write_native_message_json(&upstream_b, &ctx.messages[history_count + 1])
+	} else {
+		strings.write_string(&upstream_b, `{"role":"user","content":`)
+		write_escaped(&upstream_b, toon_payload, true)
+		strings.write_string(&upstream_b, `}`)
+	}
+
+	strings.write_byte(&upstream_b, ']')
+	if len(tools_raw) > 0 {
+		strings.write_string(&upstream_b, `,"tools":`)
+		strings.write_string(&upstream_b, tools_raw)
+	}
 	if t, t_ok := chat_req.temperature.?; t_ok {
 		fmt.sbprintf(&upstream_b, `,"temperature":%f`, t)
 	}
