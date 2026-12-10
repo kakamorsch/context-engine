@@ -4,7 +4,7 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1, 2, 3, 4, 5 e 6 implementadas
+## Status: Fases 1, 2, 3, 4, 5, 6, 7 e 8 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -14,6 +14,8 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 | 4 | Transporte HTTP/HTTPS + streaming SSE passthrough | ✅ |
 | 5 | Camada de entrada (servidor HTTP proxy drop-in + CLI interativo) | ✅ |
 | 6 | Otimização de contexto agêntico & integração Hermes Agent (ReAct) | ✅ |
+| 7 | Filtro determinístico de tools (RTK-inspired), Tee Recovery & Analytics (`gain`) | ✅ |
+| 8 | Redução de perda de contexto (Tokenizer/BM25 lexical + PT↔EN), filtros `code`/`infra`/`linter` & `init` hooks | ✅ |
 
 ## Componentes
 
@@ -108,6 +110,35 @@ enviado a LLMs, reduzindo latência e custo de tokens.
   suporte ao perfil agêntico via CLI (`-mode agent`, `-max-tool-tokens`, `-tool-decay`) ou variáveis
   de ambiente (`CE_MODE=agent`), com compilação testada e compatível com `linux_arm64`.
 
+**Fase 7**
+- **Compressor Determinístico de Saídas de Ferramentas** (`src/engine/filter.odin`) —
+  estratégias determinísticas inspiradas no RTK (Rust Token Killer), implementadas
+  em DOD puro dentro da `Request_Arena` (zero regex, zero deps):
+  1. *Noise Stripping*: remove sequências ANSI (CSI/OSC) e sobrescritas `\r` de progress bars (fast-path zero-copy quando limpo);
+  2. *Domain/Command-Aware Filtering*: detecta automaticamente (ou via `tool_calls` do turno anterior / `-cmd`) minificação lossless de JSON, limpeza de dicas/contexto de `git status`/`git diff` e filtragem de logs de teste/build preservando falhas (±2 linhas de contexto) e sumários;
+  3. *Line Deduplication*: colapsa linhas repetidas consecutivas (com normalização de timestamp) e de alta frequência em logs intercalados (`[xN]`), além de linhas em branco/separadores decorativos;
+  4. *Smart Signal-Preserving Truncation* (`src/engine/window.odin`): ao truncar outputs acima do limite, preserva linhas de erro críticas do trecho intermediário junto com head e tail;
+  5. *Verbose Safeguard*: respeita flags explícitas (`--nocapture`, `--verbose`, `-vv`, `--raw`).
+- **Failure Recovery / Tee Spillover** (`src/engine/tee.odin`) —
+  com `-tee-dir` (ou `CE_TEE_DIR`), salva o output bruto integral em disco (deduplicado por hash FNV-1a) e anexa um ponteiro de 1 linha (`[full output saved: ...]`) para lazy-load sob demanda pelo agente.
+- **Telemetria Persistente & Analytics (`gain` / `GET /stats`)** (`src/engine/telemetry.odin`, `server.odin`, `main.odin`) —
+  log append-only TSV sem dependências externas (sem SQLite), headers `X-Tokens-Filtered` e `X-Context-Engine-Us`, endpoint `GET /stats` no proxy e subcomando CLI `context-engine gain` (`-daily`, `-history`, `-cost-per-m`).
+- **CLI Pipe Filter (`context-engine filter`)** (`main.odin`) —
+  permite usar o mesmo motor como filtro CLI/hook estilo RTK (`cargo test 2>&1 | ./context-engine filter -cmd "cargo test" -stats`) com execução na casa de dezenas de microssegundos.
+
+**Fase 8**
+- **Redução de Perda de Contexto no Tokenizer & BM25** (`src/engine/tokenizer.odin`, `relevance.odin`, `window.odin`) —
+  - Correção em `match_token` quando um prefixo de 2 bytes existe em `root2_next` como nó não-terminal (`NO_TOKEN`): preserva `best_id`/`best_len` do nível 1 em vez de cair para o valor ASCII bruto (que colidia com ranks reais do vocabulário `cl100k_base`).
+  - Truncamento seguro para UTF-8 (`snap_utf8_start`/`snap_utf8_end` em `window.odin`): nunca fatia caracteres acentuados ou multi-byte no meio.
+  - Índice lexical normalizado paralelo em `Term_Stats` (`norm_ids`/`norm_counts` + `entity_salience`), imune a prefixo de espaço BPE (`" database"` vs `"DATABASE"`), maiúsculas/minúsculas, acentos UTF-8, `camelCase`/`snake_case`/`kebab-case`, com stem de 6 bytes e expansão bilíngue PT↔EN na query (fecha o gap T2 do benchmark NIaH).
+  - `entity_salience` + `entity_boost`: promove declarações críticas estruturadas (`UPPER_SNAKE_CASE = ...`, endereços IPv4) sobre logs genéricos.
+- **Filtros `code`, `infra` e `linter`** (`src/engine/filter.odin`) —
+  - `code` (`filter_code_signatures`): extrai assinaturas, imports e definições de tipos (`struct`/`enum`/`interface`/`trait`) omitindo corpos de funções (Odin, Rust, Go, TS/JS, Python), equivalente ao `rtk read -l aggressive`.
+  - `infra` (`filter_infra_output`): limpa ruído de `docker build`/`pull`, `terraform plan`/`apply` e eventos `Normal` do `kubectl`.
+  - `linter` (`filter_linter_output`): preserva 100% dos erros e agrupa warnings idênticos (`[+N more identical warnings]`).
+- **Auto-configuração de Hooks (`context-engine init`)** (`src/engine/hooks.odin`, `main.odin`) —
+  gera e instala scripts `PreToolUse` para Claude Code (`-target claude -g`), guia/env para Hermes Agent (`-target hermes`) e funções bash/zsh (`-target shell`: `ce-run`, `ce-read`, `ce-gain`).
+
 
 ## Decisão TOON vs TRON (medida no payload real)
 
@@ -177,11 +208,32 @@ No modo `agent`:
 ./context-engine chat -upstream http://localhost:11434/v1/chat/completions -model llama3 -budget 4096
 ```
 
+### Modo Filtro CLI (RTK-style), Hooks (`init`) & Analytics (`gain`)
+
+```sh
+# Filtrar saída de terminal via pipe (ou -file)
+cargo test 2>&1 | ./context-engine filter -cmd "cargo test" -stats
+
+# Ler apenas assinaturas e structs de código-fonte (estilo rtk read -l aggressive)
+./context-engine filter -kind code -file src/engine/server.odin -cmd src/engine/server.odin -stats
+
+# Com truncamento BPE exato + tee recovery para outputs gigantes
+./context-engine filter -file build.log -max-tokens 512 -tee-dir /tmp/ce-tee -stats
+
+# Gerar/instalar hooks para Claude Code, Hermes ou Shell
+./context-engine init -target claude        # preview seguro
+./context-engine init -target claude -g     # grava em ~/.local/share/context-engine/hooks/
+eval "$(./context-engine init -target shell)"
+
+# Dashboard de economia acumulada (quebra: Filtro vs BM25 vs TOON)
+./context-engine gain -daily -history -cost-per-m 0.30
+```
+
 ### Testes e Benchmarks
 
 ```sh
-odin test src/engine        # 50 testes (core:testing)
-odin run bench -o:speed     # benchmark de latência + serialização + streaming
+odin test src/engine        # 68 testes (core:testing)
+odin run bench -o:speed     # benchmark de latência + serialização + streaming + filtros (Fases 7–8)
 ```
 
 Teste de integração HTTPS real (opcional, pulado por padrão):
@@ -226,12 +278,21 @@ típica < 10µs; nesta máquina o `encode` de 2KB custa ~17µs e o
 por ciclo. Reduzi-la exigiria trabalho no tokenizador (Fase 1), fora do
 escopo desta fase.
 
+Baseline das Fases 7 e 8 (mesma máquina, `-o:speed`):
+
+| Métrica | Medido |
+|---|---|
+| Ciclo típico c/ índice duplo BPE + lexical normalizado (16 msgs, 32KB) | **p50 ~0,74 ms / p99 ~0,88 ms** (meta < 1 ms ✅) |
+| Filtro determinístico (log de teste 18KB c/ ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~83 µs** / **p99 ~110 µs** |
+| Filtro de código (`src/engine/server.odin`, 22KB) | **6.575 → 1.230 tokens (−81,3%)**, **23.485 → 4.871 B**, **p50 ~98 µs** |
+
 ## Layout
 
 ```
 src/engine/   package engine (memory, context, tokenizer, relevance, window,
-              serialize, sse, http, http_curl, stream + testes)
-bench/        benchmark do pipeline (Fases 1–4)
+              serialize, sse, http, http_curl, stream, server, filter, tee,
+              telemetry, hooks + testes)
+bench/        benchmark do pipeline (Fases 1–4, 7–8)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/superpowers/plans/   planos de implementação por fase
 ```

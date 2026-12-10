@@ -94,7 +94,7 @@ push_message :: proc(
 		recency_weight    = 0,
 		token_count       = u32(len(tokens)),
 	})
-	append(&ctx.term_stats, term_stats_build(tokens, alloc))
+	append(&ctx.term_stats, term_stats_build_enriched(tokens, effective_content, alloc))
 }
 
 // Variante sem tokenização para testes/ingestão de conteúdo já processado.

@@ -38,6 +38,34 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   nativa para mensagens ativas (`write_native_message_json`), perfil `-mode agent`
   e cross-compilação limpa para `linux_arm64`. Simulação ReAct de 10 turnos com
   overhead de poda e ranking sub-milissegundo (< 500µs).
+- **Fase 7 implementada**: Compressão determinística de saídas de ferramentas
+  (RTK-inspired) em `filter.odin` (strip ANSI/CR zero-copy fast-path, minificação
+  lossless de JSON, filtragem command/content-aware para `git status`/`git diff` e
+  runners de teste preservando erros ±2 linhas, deduplicação de linhas com
+  normalização de timestamp, salvaguarda `--nocapture`/`--verbose`), truncamento
+  inteligente preservando erros intermediários (`window.odin`), recovery em disco
+  via `tee.odin` (`-tee-dir`), telemetria persistente append-only TSV em
+  `telemetry.odin` (`GET /stats`, headers `X-Tokens-Filtered` e
+  `X-Context-Engine-Us`), subcomandos CLI `filter` e `gain` (`main.odin`), além
+  de correções no proxy (prefixo `Authorization:`, reset de `temp_allocator`,
+  contagem pré-filtro em `X-Tokens-Original`, fronteira segura de cauda nativa em
+  modo híbrido). 59 testes passando; filtro de log 18KB reduz −98,9% em p50 ~89µs.
+- **Fase 8 implementada**: Redução de perda de contexto no tokenizer/BM25 +
+  filtros `code`/`infra`/`linter` + gerador de hooks `init`:
+  - Fix em `match_token` (`tokenizer.odin`): preserva `best_id` do nível 1 antes
+    de saltar para `root2_next`, evitando emissão incorreta do byte ASCII bruto
+    quando prefixos de 2 bytes são não-terminais.
+  - Truncamento UTF-8 safe (`snap_utf8_start`/`snap_utf8_end` em `window.odin`).
+  - Índice lexical normalizado paralelo em `Term_Stats` (`relevance.odin`):
+    case/acento-folded, split `camelCase`/`snake_case`/`kebab-case`, stem de 6
+    bytes, expansão bilíngue PT↔EN na query (resolve NIaH T2) e `entity_salience`
+    com `entity_boost` para fatos críticos estruturados.
+  - Filtros `code` (assinaturas/tipos preservados, corpos omitidos — −81,3% em
+    `server.odin` em ~98µs), `infra` (`docker`/`kubectl`/`terraform`) e `linter`
+    (agrupamento de warnings repetidos) em `filter.odin`.
+  - Subcomando `init` (`hooks.odin` + `main.odin`) para Claude Code (`PreToolUse`),
+    Hermes Agent e Shell (`ce-run`/`ce-read`/`ce-gain`). 68 testes passando;
+    ciclo típico (32KB) p50 ~0,74ms / p99 ~0,88ms (< 1ms).
 
 ## Regras de código (DOD)
 

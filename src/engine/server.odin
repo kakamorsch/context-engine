@@ -6,6 +6,7 @@ import "core:mem"
 import "core:net"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
 // ============================================================================
 // Fase 5 — Camada de Entrada: Servidor HTTP Proxy Drop-in
@@ -63,6 +64,9 @@ Server_Config :: struct {
 	max_tool_output_tokens: int,    // default 1024 no modo agent
 	tool_recency_decay:     f32,    // default 0.35 no modo agent
 	atomic_tool_pairing:    bool,   // default true no modo agent
+	enable_tool_filter:     bool,   // default true no modo agent (compressor RTK-inspired)
+	tee_dir:                string, // se != "", salva outputs brutos comprimidos em disco
+	telemetry:              ^Telemetry_Store, // opcional: métricas acumuladas + persistência TSV
 }
 
 // Faz parse da linha de requisição e headers HTTP/1.1 a partir de `header` (até \r\n\r\n).
@@ -365,6 +369,7 @@ server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
 	}
 	defer {
 		request_arena_destroy(&arena)
+		free_all(context.temp_allocator)
 		net.close(socket)
 	}
 	alloc := request_arena_allocator(&arena)
@@ -388,7 +393,18 @@ server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
 
 	// GET /health ou GET /
 	if req.head.method == .GET && (req.head.path == "/health" || req.head.path == "/") {
-		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.0"}`)
+		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.1"}`)
+		return
+	}
+
+	// GET /stats — telemetria acumulada do daemon
+	if req.head.method == .GET && req.head.path == "/stats" {
+		summary: Telemetry_Summary
+		if cfg.telemetry != nil {
+			summary = cfg.telemetry.summary
+		}
+		stats_json := telemetry_summary_json(summary, alloc)
+		http_write_response(socket, 200, "OK", "application/json", stats_json)
 		return
 	}
 
@@ -464,7 +480,9 @@ server_handle_chat_completions :: proc(
 		return
 	}
 
+	t_pipeline_start := time.now()
 	is_agent_mode := (cfg.mode == "agent")
+	tool_filter_active := cfg.enable_tool_filter || is_agent_mode
 
 	max_tool_tokens := cfg.max_tool_output_tokens
 	if max_tool_tokens == 0 && is_agent_mode {
@@ -486,29 +504,93 @@ server_handle_chat_completions :: proc(
 		budget = u32(cfg.default_budget)
 	}
 
-	// 2. Ingestão no Chat_Context (com truncamento de saídas gigantes se configurado)
+	// Mapa call_id -> pista de comando (para filtragem command-aware de outputs de tools)
+	call_hints := make(map[string]string, alloc)
+	if tool_filter_active {
+		for m in chat_req.messages {
+			if m.role == "assistant" && len(m.tool_calls) > 0 {
+				for tc in m.tool_calls {
+					if len(tc.id) > 0 {
+						hint := strings.concatenate({tc.function.name, " ", tc.function.arguments}, alloc)
+						call_hints[tc.id] = hint
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Ingestão no Chat_Context (com filtragem determinística + truncamento + tee)
 	ctx := chat_context_init(alloc, len(chat_req.messages))
+	tokens_original: u32 = 0
 	for m in chat_req.messages {
 		tc_slice: []Tool_Call = nil
 		if len(m.tool_calls) > 0 {
 			tc_slice = m.tool_calls[:]
 		}
-		content := m.content
-		if m.role == "tool" && max_tool_tokens > 0 {
-			content = truncate_tool_output(content, max_tool_tokens, cfg.tokenizer, alloc)
-		}
-		push_message(&ctx, cfg.tokenizer, m.role, content, m.tool_call_id, m.name, tc_slice)
-	}
-	tokens_original := total_tokens(&ctx)
+		raw_content := m.content
+		content := raw_content
+		raw_tool_tokens: u32 = 0
+		is_tool_msg := (m.role == "tool")
 
-	// 3. Relevância BM25 + Janela com Âncoras e Poda Atômica
+		if is_tool_msg && (tool_filter_active || max_tool_tokens > 0) {
+			raw_tool_tokens = count_tokens(cfg.tokenizer, raw_content)
+			was_filtered := false
+
+			if tool_filter_active && len(content) > 0 {
+				cmd_hint := m.name
+				if h, ok := call_hints[m.tool_call_id]; ok && len(h) > 0 {
+					cmd_hint = h
+				}
+				fres := filter_tool_output(content, filter_options_default(cmd_hint), alloc)
+				if fres.was_modified {
+					content = fres.content
+					was_filtered = true
+				}
+			}
+
+			was_truncated := false
+			if max_tool_tokens > 0 {
+				before_trunc := content
+				content = truncate_tool_output(content, max_tool_tokens, cfg.tokenizer, alloc)
+				if len(content) != len(before_trunc) {
+					was_truncated = true
+				}
+			}
+
+			// Tee recovery: salva output bruto em disco quando houve redução relevante
+			if len(cfg.tee_dir) > 0 && (was_truncated || (was_filtered && len(content) * 5 <= len(raw_content) * 4)) {
+				label := (len(m.name) > 0) ? m.name : m.tool_call_id
+				if tee_path, tok_ok := tee_save_raw(cfg.tee_dir, label, raw_content, alloc); tok_ok {
+					content = tee_append_pointer(content, tee_path, raw_tool_tokens, alloc)
+				}
+			}
+		}
+
+		push_message(&ctx, cfg.tokenizer, m.role, content, m.tool_call_id, m.name, tc_slice)
+		if is_tool_msg && raw_tool_tokens > 0 {
+			tokens_original += raw_tool_tokens
+		} else {
+			tokens_original += ctx.scores[len(ctx.scores) - 1].token_count
+		}
+	}
+	tokens_after_filter := total_tokens(&ctx)
+	tokens_filtered: u32 = 0
+	if tokens_original > tokens_after_filter {
+		tokens_filtered = tokens_original - tokens_after_filter
+	}
+
+	// 3. Relevância BM25 (BPE + Lexical Normalizado + Entity Salience) + Janela com Âncoras e Poda Atômica
 	pruned := 0
 	if len(ctx.messages) > 1 {
-		rank_messages(&ctx, len(ctx.messages) - 1, alloc, tool_lambda = tool_lambda)
+		entity_boost: f32 = is_agent_mode ? 0.15 : 0.05
+		rank_messages(&ctx, len(ctx.messages) - 1, alloc, tool_lambda = tool_lambda, entity_boost = entity_boost)
 		pruned = window_enforce(&ctx, budget, alloc, atomic_tool_pairing = atomic_pairing)
 	}
 	tokens_after_prune := total_tokens(&ctx)
-	tokens_pruned := tokens_original - tokens_after_prune
+	tokens_pruned: u32 = 0
+	if tokens_after_filter > tokens_after_prune {
+		tokens_pruned = tokens_after_filter - tokens_after_prune
+	}
 
 	// 4. Compactador TOON
 	tools_raw := extract_json_field_raw(string(req.body), "tools")
@@ -524,33 +606,65 @@ server_handle_chat_completions :: proc(
 		tokens_saved = 0
 	}
 
-	// 5. Telemetria nos headers
-	telemetry := make([dynamic]string, 0, 5, alloc)
-	append(&telemetry, fmt.tprintf("X-Tokens-Original: %d", tokens_original))
-	append(&telemetry, fmt.tprintf("X-Tokens-Pruned: %d", tokens_pruned))
-	append(&telemetry, fmt.tprintf("X-Tokens-TOON: %d", tokens_toon))
-	append(&telemetry, fmt.tprintf("X-Tokens-Saved: %d", tokens_saved))
-	if tokens_original > 0 {
-		pct := f32(tokens_saved) / f32(tokens_original) * 100.0
-		append(&telemetry, fmt.tprintf("X-Tokens-Saved-Percent: %.1f%%", pct))
+	elapsed_us := u64(time.duration_microseconds(time.since(t_pipeline_start)))
+
+	// Persiste telemetria se configurada
+	if cfg.telemetry != nil {
+		telemetry_record_event(cfg.telemetry, Telemetry_Record{
+			timestamp_unix      = time.to_unix_seconds(time.now()),
+			mode                = is_agent_mode ? "agent" : "proxy",
+			label               = chat_req.model,
+			tokens_original     = u64(tokens_original),
+			tokens_after_filter = u64(tokens_after_filter),
+			tokens_after_prune  = u64(tokens_after_prune),
+			tokens_final        = u64(tokens_toon),
+			elapsed_us          = elapsed_us,
+		}, alloc)
 	}
 
-	// 6. Upstream payload com suporte a histórico TOON + últimos 2 turnos nativos em modo agent
+	// 5. Telemetria nos headers (alocados na arena da requisição)
+	telemetry := make([dynamic]string, 0, 7, alloc)
+	append(&telemetry, fmt.aprintf("X-Tokens-Original: %d", tokens_original, allocator = alloc))
+	append(&telemetry, fmt.aprintf("X-Tokens-Filtered: %d", tokens_filtered, allocator = alloc))
+	append(&telemetry, fmt.aprintf("X-Tokens-Pruned: %d", tokens_pruned, allocator = alloc))
+	append(&telemetry, fmt.aprintf("X-Tokens-TOON: %d", tokens_toon, allocator = alloc))
+	append(&telemetry, fmt.aprintf("X-Tokens-Saved: %d", tokens_saved, allocator = alloc))
+	if tokens_original > 0 {
+		pct := f32(tokens_saved) / f32(tokens_original) * 100.0
+		append(&telemetry, fmt.aprintf("X-Tokens-Saved-Percent: %.1f%%", pct, allocator = alloc))
+	}
+	append(&telemetry, fmt.aprintf("X-Context-Engine-Us: %d", elapsed_us, allocator = alloc))
+
+	// 6. Upstream payload com suporte a histórico TOON + cauda nativa segura em modo agent
 	upstream_b := strings.builder_make(alloc)
 	strings.write_string(&upstream_b, `{"model":`)
 	write_escaped(&upstream_b, chat_req.model, true)
 	strings.write_string(&upstream_b, `,"stream":true,"messages":[`)
 
 	if is_agent_mode && len(tools_raw) > 0 && len(ctx.messages) > 2 {
-		// Modo agêntico híbrido: histórico anterior em TOON + últimos 2 turnos nativos
+		// Modo agêntico híbrido: encontra fronteira segura para não gerar
+		// role:"tool" órfão na cauda nativa.
 		history_count := len(ctx.messages) - 2
-		toon_history := serialize_toon_agent(ctx.messages[:history_count], alloc)
-		strings.write_string(&upstream_b, `{"role":"user","content":`)
-		write_escaped(&upstream_b, toon_history, true)
-		strings.write_string(&upstream_b, `},`)
-		write_native_message_json(&upstream_b, &ctx.messages[history_count])
-		strings.write_byte(&upstream_b, ',')
-		write_native_message_json(&upstream_b, &ctx.messages[history_count + 1])
+		for history_count > 0 && ctx.messages[history_count].role == "tool" {
+			history_count -= 1
+		}
+		if history_count > 0 {
+			toon_history := serialize_toon_agent(ctx.messages[:history_count], alloc)
+			strings.write_string(&upstream_b, `{"role":"user","content":`)
+			write_escaped(&upstream_b, toon_history, true)
+			strings.write_string(&upstream_b, `}`)
+			for idx in history_count ..< len(ctx.messages) {
+				strings.write_byte(&upstream_b, ',')
+				write_native_message_json(&upstream_b, &ctx.messages[idx])
+			}
+		} else {
+			for idx in 0 ..< len(ctx.messages) {
+				if idx > 0 {
+					strings.write_byte(&upstream_b, ',')
+				}
+				write_native_message_json(&upstream_b, &ctx.messages[idx])
+			}
+		}
 	} else {
 		strings.write_string(&upstream_b, `{"role":"user","content":`)
 		write_escaped(&upstream_b, toon_payload, true)
@@ -572,11 +686,11 @@ server_handle_chat_completions :: proc(
 
 	upstream_body := strings.to_string(upstream_b)
 
-	// Headers upstream
+	// Headers upstream (corrige encaminhamento de Authorization com prefixo explícito)
 	upstream_headers := make([dynamic]string, 0, 2, alloc)
 	append(&upstream_headers, "Content-Type: application/json")
 	if req.head.authorization != "" {
-		append(&upstream_headers, req.head.authorization)
+		append(&upstream_headers, strings.concatenate({"Authorization: ", req.head.authorization}, alloc))
 	} else if cfg.upstream_key != "" {
 		append(&upstream_headers, strings.concatenate({"Authorization: Bearer ", cfg.upstream_key}, alloc))
 	}

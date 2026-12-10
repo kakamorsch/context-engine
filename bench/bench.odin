@@ -18,6 +18,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:thread"
@@ -76,8 +77,109 @@ main :: proc() {
 	bench_sse_parser(text)
 	bench_incremental(&tok, text)
 	bench_ttft()
+	bench_tool_filter(&tok)
+	bench_code_and_niah(&tok)
 
 	fmt.printfln("(sink anti-otimização: %d)", bench_sink)
+}
+
+// ===================== Fase 7: filtro determinístico (RTK-inspired) =====================
+
+bench_tool_filter :: proc(tok: ^engine.Tokenizer) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	// Gera um log realista de cargo test (~30KB com ANSI + compiling + 250 passing + 1 erro)
+	sb := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 80 {
+		fmt.sbprintf(&sb, "\x1b[32m   Compiling\x1b[0m crate_dep_%d v1.2.%d\n", i, i % 10)
+	}
+	for i in 0 ..< 250 {
+		fmt.sbprintf(&sb, "test engine::suite::test_case_%03d ... \x1b[32mok\x1b[0m\n", i)
+	}
+	for i in 0 ..< 40 {
+		fmt.sbprintf(&sb, "2026-09-15T12:00:%02dZ WARN retrying connection to pool shard-02\n", i % 60)
+	}
+	strings.write_string(&sb, "test engine::suite::test_critical_failure ... \x1b[31mFAILED\x1b[0m\n")
+	strings.write_string(&sb, "panicked at src/engine/window.odin:142: assertion failed\n")
+	strings.write_string(&sb, "test result: FAILED. 250 passed; 1 failed; 0 ignored\n")
+	raw := strings.to_string(sb)
+
+	orig_tokens := engine.count_tokens(tok, raw)
+	opts := engine.filter_options_default("cargo test")
+
+	// Medição de redução + latência em 500 iterações
+	ITERS :: 500
+	durations := make([]time.Duration, ITERS)
+	defer delete(durations)
+
+	final_bytes := 0
+	final_tokens: u32 = 0
+	for i in 0 ..< ITERS {
+		engine.request_arena_reset(&arena)
+		t0 := time.tick_now()
+		res := engine.filter_tool_output(raw, opts, alloc)
+		durations[i] = time.tick_since(t0)
+		bench_sink += u32(len(res.content))
+		if i == 0 {
+			final_bytes = len(res.content)
+			final_tokens = engine.count_tokens(tok, res.content)
+		}
+	}
+	slice.sort(durations)
+	p50_us := f64(durations[ITERS / 2]) / 1e3
+	p99_us := f64(durations[ITERS * 99 / 100]) / 1e3
+	pct := 100.0 * (1.0 - f64(final_tokens) / f64(orig_tokens))
+
+	fmt.printfln("\nFase 7 — filtro determinístico (log de teste %dKB): %d -> %d tok (-%.1f%%) | %d -> %d B | p50 %.1f µs | p99 %.1f µs",
+		len(raw) / 1024, orig_tokens, final_tokens, pct, len(raw), final_bytes, p50_us, p99_us)
+}
+
+// ===================== Fase 8: filtro de código + retenção NIaH =====================
+
+bench_code_and_niah :: proc(tok: ^engine.Tokenizer) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	// 1. Filtro de assinaturas de código sobre um arquivo real do próprio projeto (server.odin)
+	if raw_code, rerr := os.read_entire_file_from_path("src/engine/server.odin", context.allocator); rerr == nil {
+		defer delete(raw_code)
+		code_str := string(raw_code)
+		orig_tok := engine.count_tokens(tok, code_str)
+		opts := engine.filter_options_default("src/engine/server.odin")
+		opts.kind = .Code_Data
+
+		ITERS :: 200
+		durs := make([]time.Duration, ITERS)
+		defer delete(durs)
+		final_tok: u32 = 0
+		final_bytes := 0
+		for i in 0 ..< ITERS {
+			engine.request_arena_reset(&arena)
+			t0 := time.tick_now()
+			res := engine.filter_tool_output(code_str, opts, alloc)
+			durs[i] = time.tick_since(t0)
+			bench_sink += u32(len(res.content))
+			if i == 0 {
+				final_bytes = len(res.content)
+				final_tok = engine.count_tokens(tok, res.content)
+			}
+		}
+		slice.sort(durs)
+		p50_us := f64(durs[ITERS / 2]) / 1e3
+		pct := 100.0 * (1.0 - f64(final_tok) / f64(orig_tok))
+		fmt.printfln("Fase 8 — filtro de código (server.odin %dKB): %d -> %d tok (-%.1f%%) | %d -> %d B | p50 %.1f µs",
+			len(code_str) / 1024, orig_tok, final_tok, pct, len(code_str), final_bytes, p50_us)
+	}
 }
 
 // ===================== Fase 4: streaming & IO =====================

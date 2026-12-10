@@ -2,13 +2,15 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
 import engine "src/engine"
 
 Config :: struct {
-	cmd:                    string, // "serve", "chat", "help"
+	cmd:                    string, // "serve", "chat", "filter", "gain", "help"
 	server_mode:            string, // "chat" ou "agent"
 	port:                   int,
 	upstream_url:           string,
@@ -19,6 +21,25 @@ Config :: struct {
 	max_tool_output_tokens: int,
 	tool_recency_decay:     f32,
 	atomic_tool_pairing:    bool,
+	enable_tool_filter:     bool,
+	disable_tool_filter:    bool,
+	tee_dir:                string,
+	metrics_file:           string,
+	no_metrics:             bool,
+	// Flags específicas de `filter`
+	filter_cmd:             string,
+	filter_file:            string,
+	filter_kind:            string,
+	filter_max_tokens:      int,
+	filter_stats:           bool,
+	filter_exact_bpe:       bool,
+	// Flags específicas de `gain`
+	gain_daily:             bool,
+	gain_history:           bool,
+	gain_cost_per_m:        f64,
+	// Flags específicas de `init`
+	init_target:            string, // "claude", "hermes", "shell"
+	init_write:             bool,   // false = dry-run/preview; true = grava em ~/.local/share/...
 }
 
 parse_env_or_default :: proc(env_name, def: string) -> string {
@@ -52,13 +73,18 @@ parse_cli_args :: proc() -> Config {
 		max_tool_output_tokens = parse_int_env_or_default("MAX_TOOL_OUTPUT_TOKENS", 0),
 		tool_recency_decay     = 0,
 		atomic_tool_pairing    = false,
+		tee_dir                = parse_env_or_default("CE_TEE_DIR", ""),
+		metrics_file           = engine.telemetry_default_metrics_path(context.allocator),
+		filter_kind            = "auto",
+		gain_cost_per_m        = 0.30,
+		init_target            = "claude",
 	}
 
 	args := os.args[1:]
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		if arg == "serve" || arg == "chat" || arg == "help" {
+		if arg == "serve" || arg == "chat" || arg == "filter" || arg == "gain" || arg == "init" || arg == "help" {
 			cfg.cmd = arg
 			i += 1
 			continue
@@ -121,11 +147,98 @@ parse_cli_args :: proc() -> Config {
 			i += 2
 			continue
 		}
+		if arg == "-tool-filter" || arg == "--tool-filter" {
+			cfg.enable_tool_filter = true
+			i += 1
+			continue
+		}
+		if arg == "-no-tool-filter" || arg == "--no-tool-filter" {
+			cfg.disable_tool_filter = true
+			i += 1
+			continue
+		}
+		if (arg == "-tee-dir" || arg == "--tee-dir") && i + 1 < len(args) {
+			cfg.tee_dir = args[i + 1]
+			i += 2
+			continue
+		}
+		if (arg == "-metrics-file" || arg == "--metrics-file") && i + 1 < len(args) {
+			cfg.metrics_file = args[i + 1]
+			i += 2
+			continue
+		}
+		if arg == "-no-metrics" || arg == "--no-metrics" {
+			cfg.no_metrics = true
+			i += 1
+			continue
+		}
+		if (arg == "-cmd" || arg == "--cmd") && i + 1 < len(args) {
+			cfg.filter_cmd = args[i + 1]
+			i += 2
+			continue
+		}
+		if (arg == "-file" || arg == "--file") && i + 1 < len(args) {
+			cfg.filter_file = args[i + 1]
+			i += 2
+			continue
+		}
+		if (arg == "-kind" || arg == "--kind") && i + 1 < len(args) {
+			cfg.filter_kind = args[i + 1]
+			i += 2
+			continue
+		}
+		if (arg == "-max-tokens" || arg == "--max-tokens") && i + 1 < len(args) {
+			if mt, ok := strconv.parse_int(args[i + 1]); ok {
+				cfg.filter_max_tokens = mt
+			}
+			i += 2
+			continue
+		}
+		if arg == "-stats" || arg == "--stats" {
+			cfg.filter_stats = true
+			i += 1
+			continue
+		}
+		if arg == "-exact-bpe" || arg == "--exact-bpe" {
+			cfg.filter_exact_bpe = true
+			i += 1
+			continue
+		}
+		if arg == "-daily" || arg == "--daily" {
+			cfg.gain_daily = true
+			i += 1
+			continue
+		}
+		if arg == "-history" || arg == "--history" {
+			cfg.gain_history = true
+			i += 1
+			continue
+		}
+		if (arg == "-cost-per-m" || arg == "--cost-per-m") && i + 1 < len(args) {
+			if c, ok := strconv.parse_f64(args[i + 1]); ok {
+				cfg.gain_cost_per_m = c
+			}
+			i += 2
+			continue
+		}
+		if (arg == "-target" || arg == "--target") && i + 1 < len(args) {
+			cfg.init_target = args[i + 1]
+			i += 2
+			continue
+		}
+		if arg == "-g" || arg == "--global" || arg == "-write" || arg == "--write" {
+			cfg.init_write = true
+			i += 1
+			continue
+		}
 		i += 1
 	}
 
 	if cfg.server_mode == "agent" {
 		cfg.atomic_tool_pairing = true
+		if !cfg.disable_tool_filter {
+			cfg.enable_tool_filter = true
+		}
 		if cfg.max_tool_output_tokens == 0 {
 			cfg.max_tool_output_tokens = 1024
 		}
@@ -138,23 +251,311 @@ parse_cli_args :: proc() -> Config {
 }
 
 print_help :: proc() {
-	fmt.println("Context Engine v1.0 — Harness de ultra-performance para contexto de LLMs")
+	fmt.println("Context Engine v1.2 — Harness de ultra-performance para contexto de LLMs")
 	fmt.println("\nUso:")
 	fmt.println("  context-engine [comando] [flags]")
 	fmt.println("\nComandos:")
-	fmt.println("  serve       Inicia o servidor proxy HTTP drop-in (padrão)")
+	fmt.println("  serve       Inicia o servidor proxy HTTP drop-in (padrão; rotas /v1/chat/completions, /stats, /health)")
 	fmt.println("  chat        Inicia o modo interativo estilo REPL no terminal")
+	fmt.println("  filter      Filtra e compacta saída de terminal/ferramenta/código via stdin ou -file (estilo RTK)")
+	fmt.println("  gain        Exibe dashboard de economia de tokens (BPE exato) e custo estimado")
+	fmt.println("  init        Gera/instala hooks transparentes para Claude Code, Hermes Agent ou Shell")
 	fmt.println("  help        Exibe esta mensagem de ajuda")
-	fmt.println("\nFlags:")
-	fmt.println("  -port <num>       Porta do servidor (default: 8080 ou $PORT)")
-	fmt.println("  -upstream <url>   URL de chat completions (default: http://localhost:11434/v1/chat/completions)")
-	fmt.println("  -api-key <key>    Bearer token de autenticação (default: $OPENAI_API_KEY)")
-	fmt.println("  -budget <tokens>  Orçamento máximo de tokens (default: 4096)")
+	fmt.println("\nFlags gerais / serve:")
+	fmt.println("  -port <num>            Porta do servidor (default: 8080 ou $PORT)")
+	fmt.println("  -upstream <url>        URL de chat completions (default: http://localhost:11434/v1/chat/completions)")
+	fmt.println("  -api-key <key>         Bearer token de autenticação (default: $OPENAI_API_KEY)")
+	fmt.println("  -budget <tokens>       Orçamento máximo de tokens (default: 4096)")
 	fmt.println("  -model <nome>          Modelo upstream padrão (default: llama3)")
 	fmt.println("  -vocab <path>          Caminho do vocabulário BPE (default: data/vocab.bpe)")
-	fmt.println("  -mode <chat|agent>     Perfil de operação: chat convencional ou agent (Hermes/ReAct) (default: chat)")
+	fmt.println("  -mode <chat|agent>     Perfil: chat ou agent (Hermes/ReAct) (default: chat)")
 	fmt.println("  -max-tool-tokens <num> Limite máximo de tokens por output de tool (default: 1024 em agent)")
 	fmt.println("  -tool-decay <f32>      Taxa de decaimento temporal para role=tool (default: 0.35 em agent)")
+	fmt.println("  -tool-filter           Ativa filtro determinístico RTK-style para role=tool (default: on em agent)")
+	fmt.println("  -tee-dir <dir>         Diretório para salvar outputs brutos comprimidos (lazy-load recovery)")
+	fmt.println("  -metrics-file <path>   Arquivo TSV de telemetria (default: ~/.local/share/context-engine/metrics.tsv)")
+	fmt.println("  -no-metrics            Desabilita gravação de métricas em disco")
+	fmt.println("\nFlags de filter:")
+	fmt.println("  -cmd <hint>            Pista do comando (ex: \"cargo test\", \"git status\", \"docker build\")")
+	fmt.println("  -file <path>           Lê entrada de arquivo ao invés de stdin")
+	fmt.println("  -kind <tipo>           Tipo: auto, generic, test, git, json, code, infra, linter, raw (default: auto)")
+	fmt.println("  -max-tokens <num>      Trunca saída preservando head/erros/tail se exceder limite BPE")
+	fmt.println("  -exact-bpe             Carrega vocab.bpe para contagem exata (default: fast est <2ms; auto-on com -max-tokens)")
+	fmt.println("  -stats                 Imprime resumo de economia e latência em stderr")
+	fmt.println("\nFlags de gain:")
+	fmt.println("  -daily                 Exibe quebra diária de economia")
+	fmt.println("  -history               Exibe os últimos 15 eventos registrados")
+	fmt.println("  -cost-per-m <usd>      Preço por milhão de input tokens (default: 0.30)")
+	fmt.println("\nFlags de init:")
+	fmt.println("  -target <tipo>         Alvo: claude, hermes, shell (default: claude)")
+	fmt.println("  -g / -write            Grava scripts de hook em ~/.local/share/context-engine/hooks/ (default: preview)")
+}
+
+parse_filter_kind :: proc(s: string) -> engine.Filter_Kind {
+	switch strings.to_lower(s, context.temp_allocator) {
+	case "generic":
+		return .Generic
+	case "test":
+		return .Test_Log
+	case "git":
+		return .Git_Output
+	case "json":
+		return .Json_Data
+	case "code":
+		return .Code_Data
+	case "infra":
+		return .Infra_Log
+	case "linter", "lint":
+		return .Linter_Log
+	case "raw":
+		return .Raw
+	case:
+		return .Auto
+	}
+}
+
+run_filter :: proc(cfg: Config) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		fmt.eprintln("Erro: falha ao inicializar arena")
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	raw_bytes: []u8
+	read_err: os.Error
+	if len(cfg.filter_file) > 0 {
+		raw_bytes, read_err = os.read_entire_file_from_path(cfg.filter_file, alloc)
+	} else {
+		raw_bytes, read_err = os.read_entire_file_from_file(os.stdin, alloc)
+	}
+	if read_err != nil {
+		fmt.eprintfln("Erro ao ler entrada: %v", read_err)
+		return
+	}
+
+	input := string(raw_bytes)
+
+	// Carrega tokenizer BPE apenas se -max-tokens ou -exact-bpe forem solicitados,
+	// mantendo latência de cold-start do CLI filter em ~1ms (como hook de shell).
+	tok: engine.Tokenizer
+	tok_ok := false
+	if cfg.filter_max_tokens > 0 || cfg.filter_exact_bpe {
+		tok, tok_ok = engine.tokenizer_load(cfg.vocab_path)
+	}
+	defer if tok_ok {
+		engine.tokenizer_destroy(&tok)
+	}
+
+	t_start := time.now()
+
+	opts := engine.filter_options_default(cfg.filter_cmd)
+	opts.kind = parse_filter_kind(cfg.filter_kind)
+	fres := engine.filter_tool_output(input, opts, alloc)
+	out := fres.content
+
+	orig_tokens: u32
+	final_tokens: u32
+	if tok_ok {
+		orig_tokens = engine.count_tokens(&tok, input)
+		if cfg.filter_max_tokens > 0 {
+			out = engine.truncate_tool_output(out, cfg.filter_max_tokens, &tok, alloc)
+		}
+		final_tokens = engine.count_tokens(&tok, out)
+	} else {
+		orig_tokens = u32((len(input) + 3) / 4)
+		final_tokens = u32((len(out) + 3) / 4)
+	}
+
+	// Tee recovery se habilitado e houve redução relevante
+	if len(cfg.tee_dir) > 0 && len(out) < len(input) {
+		label := (len(cfg.filter_cmd) > 0) ? cfg.filter_cmd : "stdin"
+		if tee_path, saved := engine.tee_save_raw(cfg.tee_dir, label, input, alloc); saved {
+			out = engine.tee_append_pointer(out, tee_path, orig_tokens, alloc)
+			if tok_ok {
+				final_tokens = engine.count_tokens(&tok, out)
+			}
+		}
+	}
+
+	elapsed_us := u64(time.duration_microseconds(time.since(t_start)))
+
+	// Emite resultado filtrado no stdout
+	_, _ = os.write_string(os.stdout, out)
+	if len(out) > 0 && out[len(out) - 1] != '\n' {
+		_, _ = os.write_string(os.stdout, "\n")
+	}
+
+	// Persiste telemetria
+	if !cfg.no_metrics && len(cfg.metrics_file) > 0 && orig_tokens > 0 {
+		store := engine.Telemetry_Store{metrics_path = cfg.metrics_file}
+		label := (len(cfg.filter_cmd) > 0) ? cfg.filter_cmd : (len(cfg.filter_file) > 0 ? cfg.filter_file : "stdin")
+		engine.telemetry_record_event(&store, engine.Telemetry_Record{
+			timestamp_unix      = time.to_unix_seconds(time.now()),
+			mode                = "filter",
+			label               = label,
+			tokens_original     = u64(orig_tokens),
+			tokens_after_filter = u64(final_tokens),
+			tokens_after_prune  = u64(final_tokens),
+			tokens_final        = u64(final_tokens),
+			elapsed_us          = elapsed_us,
+		}, alloc)
+	}
+
+	if cfg.filter_stats {
+		saved := int(orig_tokens) - int(final_tokens)
+		if saved < 0 {
+			saved = 0
+		}
+		pct: f64 = 0.0
+		if orig_tokens > 0 {
+			pct = f64(saved) / f64(orig_tokens) * 100.0
+		}
+		tok_mode := tok_ok ? "BPE" : "est"
+		fmt.eprintfln(
+			"[context-engine filter] kind=%v | %d -> %d tok (%s, -%.1f%%) | %d -> %d B | %d us",
+			fres.kind_applied,
+			orig_tokens,
+			final_tokens,
+			tok_mode,
+			pct,
+			len(input),
+			len(out),
+			elapsed_us,
+		)
+	}
+}
+
+print_ascii_bar :: proc(pct: f64, width := 32) {
+	filled := int(pct / 100.0 * f64(width))
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > width {
+		filled = width
+	}
+	fmt.print("[")
+	for i in 0 ..< width {
+		if i < filled {
+			fmt.print("█")
+		} else {
+			fmt.print("░")
+		}
+	}
+	fmt.print("]")
+}
+
+run_gain :: proc(cfg: Config) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		fmt.eprintln("Erro: falha ao inicializar arena")
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	records, ok := engine.telemetry_load_records(cfg.metrics_file, alloc)
+	if !ok || len(records) == 0 {
+		fmt.printfln("Nenhuma métrica encontrada em '%s'.", cfg.metrics_file)
+		fmt.println("Execute requisições via `context-engine serve` ou `context-engine filter` primeiro.")
+		return
+	}
+
+	summary := engine.telemetry_aggregate(records[:])
+	pct := engine.telemetry_saved_percent(summary)
+	avg_us := engine.telemetry_avg_elapsed_us(summary)
+	usd_saved := f64(summary.tokens_saved_total) / 1_000_000.0 * cfg.gain_cost_per_m
+
+	fmt.println("\x1b[1;36m==========================================================\x1b[0m")
+	fmt.println("\x1b[1;36m  Context Engine — Token Savings Analytics (`gain`)       \x1b[0m")
+	fmt.println("\x1b[1;36m==========================================================\x1b[0m")
+	fmt.printfln("Fonte:             %s", cfg.metrics_file)
+	fmt.printfln("Eventos totais:    %d", summary.total_requests)
+	fmt.printfln("Tokens originais:  %d", summary.tokens_original)
+	fmt.printfln("Tokens finais:     %d", summary.tokens_final)
+	fmt.printf("Tokens salvos:     \x1b[1;32m%d (%.1f%%)\x1b[0m  ", summary.tokens_saved_total, pct)
+	print_ascii_bar(pct, 24)
+	fmt.println()
+	fmt.println("\nQuebra por estágio:")
+	fmt.printfln("  • Filtro de ferramentas (RTK-style): %d tokens", summary.tokens_saved_filter)
+	fmt.printfln("  • Poda BM25 + Janela deslizante:     %d tokens", summary.tokens_saved_prune)
+	fmt.printfln("  • Compactação sintática TOON:        %d tokens", summary.tokens_saved_toon)
+	fmt.printfln("\nLatência média interna: %.1f us", avg_us)
+	fmt.printfln("Economia estimada (@ $%.2f / 1M input tok): \x1b[1;32m$%.4f\x1b[0m", cfg.gain_cost_per_m, usd_saved)
+
+	if cfg.gain_daily {
+		Day_Bucket :: struct {
+			day:     string,
+			summary: engine.Telemetry_Summary,
+		}
+		day_map := make(map[string]int, alloc)
+		days := make([dynamic]Day_Bucket, 0, 16, alloc)
+
+		for rec in records {
+			t := time.unix(rec.timestamp_unix, 0)
+			y, m, d := time.date(t)
+			day_str := fmt.aprintf("%04d-%02d-%02d", y, int(m), d, allocator = alloc)
+			if idx, exists := day_map[day_str]; exists {
+				engine.telemetry_accumulate_record(&days[idx].summary, rec)
+			} else {
+				day_map[day_str] = len(days)
+				b := Day_Bucket{day = day_str}
+				engine.telemetry_accumulate_record(&b.summary, rec)
+				append(&days, b)
+			}
+		}
+		slice.sort_by(days[:], proc(a, b: Day_Bucket) -> bool { return a.day < b.day })
+
+		fmt.println("\n--- Quebra Diária ---")
+		fmt.println("Data        | Reqs | Original | Final   | Salvos   | %     | Lat(us)")
+		fmt.println("------------|------|----------|---------|----------|-------|--------")
+		for d in days {
+			fmt.printfln(
+				"%s  | %-4d | %-8d | %-7d | %-8d | %4.1f%% | %.1f",
+				d.day,
+				d.summary.total_requests,
+				d.summary.tokens_original,
+				d.summary.tokens_final,
+				d.summary.tokens_saved_total,
+				engine.telemetry_saved_percent(d.summary),
+				engine.telemetry_avg_elapsed_us(d.summary),
+			)
+		}
+	}
+
+	if cfg.gain_history {
+		fmt.println("\n--- Últimos Eventos ---")
+		start := 0
+		if len(records) > 15 {
+			start = len(records) - 15
+		}
+		fmt.println("Modo   | Label                | Orig    -> Final   | Salvo | Lat(us)")
+		fmt.println("-------|----------------------|--------------------|-------|--------")
+		for rec in records[start:] {
+			saved: u64 = 0
+			if rec.tokens_original > rec.tokens_final {
+				saved = rec.tokens_original - rec.tokens_final
+			}
+			rpct: f64 = 0
+			if rec.tokens_original > 0 {
+				rpct = f64(saved) / f64(rec.tokens_original) * 100.0
+			}
+			lbl := rec.label
+			if len(lbl) > 20 {
+				lbl = lbl[:20]
+			}
+			fmt.printfln(
+				"%-6s | %-20s | %-7d -> %-7d | %4.1f%% | %d",
+				rec.mode,
+				lbl,
+				rec.tokens_original,
+				rec.tokens_final,
+				rpct,
+				rec.elapsed_us,
+			)
+		}
+	}
 }
 
 run_chat :: proc(cfg: Config) {
@@ -176,7 +577,7 @@ run_chat :: proc(cfg: Config) {
 	ctx := engine.chat_context_init(alloc)
 
 	fmt.println("\x1b[1;36m====================================================\x1b[0m")
-	fmt.println("\x1b[1;36m  Context Engine v1.0 — Modo Chat Interativo (CLI) \x1b[0m")
+	fmt.println("\x1b[1;36m  Context Engine v1.1 — Modo Chat Interativo (CLI) \x1b[0m")
 	fmt.println("\x1b[1;36m====================================================\x1b[0m")
 	fmt.printfln("Upstream:  %s", cfg.upstream_url)
 	fmt.printfln("Modelo:    %s", cfg.model)
@@ -254,6 +655,10 @@ run_serve :: proc(cfg: Config) {
 	}
 	defer engine.tokenizer_destroy(&tok)
 
+	telemetry_store := engine.Telemetry_Store{
+		metrics_path = cfg.no_metrics ? "" : cfg.metrics_file,
+	}
+
 	server_cfg := engine.Server_Config{
 		port                   = cfg.port,
 		upstream_url           = cfg.upstream_url,
@@ -264,25 +669,90 @@ run_serve :: proc(cfg: Config) {
 		max_tool_output_tokens = cfg.max_tool_output_tokens,
 		tool_recency_decay     = cfg.tool_recency_decay,
 		atomic_tool_pairing    = cfg.atomic_tool_pairing,
+		enable_tool_filter     = cfg.enable_tool_filter && !cfg.disable_tool_filter,
+		tee_dir                = cfg.tee_dir,
+		telemetry              = &telemetry_store,
 	}
 
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
-	fmt.println("\x1b[1;32m  Context Engine v1.0 — Servidor Proxy Drop-in     \x1b[0m")
+	fmt.println("\x1b[1;32m  Context Engine v1.1 — Servidor Proxy Drop-in     \x1b[0m")
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
-	fmt.printfln("Porta:     :%d (rota: /v1/chat/completions)", cfg.port)
+	fmt.printfln("Porta:     :%d (rotas: /v1/chat/completions, /stats, /health)", cfg.port)
 	fmt.printfln("Upstream:  %s", cfg.upstream_url)
 	fmt.printfln("Orçamento: %d tokens", cfg.budget)
 	fmt.printfln("Vocab:     %s", cfg.vocab_path)
 	if cfg.server_mode == "agent" {
-		fmt.printfln("Perfil:    AGENT (Hermes bridge: poda atômica, decay %.2f, max tool %d tok)", cfg.tool_recency_decay, cfg.max_tool_output_tokens)
+		fmt.printfln(
+			"Perfil:    AGENT (poda atômica, tool-filter=%v, decay %.2f, max tool %d tok)",
+			server_cfg.enable_tool_filter,
+			cfg.tool_recency_decay,
+			cfg.max_tool_output_tokens,
+		)
 	} else {
-		fmt.println("Perfil:    CHAT (convencional)")
+		fmt.printfln("Perfil:    CHAT (tool-filter=%v)", server_cfg.enable_tool_filter)
+	}
+	if len(cfg.tee_dir) > 0 {
+		fmt.printfln("Tee dir:   %s (recovery ativo)", cfg.tee_dir)
+	}
+	if !cfg.no_metrics {
+		fmt.printfln("Métricas:  %s", cfg.metrics_file)
 	}
 	fmt.println("Pronto para receber requisições OpenAI-compatible...\n")
 
 	err := engine.server_listen_and_serve(&server_cfg)
 	if err != nil {
 		fmt.eprintfln("Erro ao executar servidor: %v", err)
+	}
+}
+
+run_init :: proc(cfg: Config) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		fmt.eprintln("Erro: falha ao inicializar arena")
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	bin_path := (len(os.args) > 0) ? os.args[0] : "context-engine"
+	opts := engine.Hook_Options{
+		binary_path = bin_path,
+		tee_dir     = cfg.tee_dir,
+		proxy_port  = cfg.port,
+		budget      = (cfg.budget > 0) ? cfg.budget : 8192,
+	}
+
+	target := strings.to_lower(cfg.init_target, alloc)
+	switch target {
+	case "shell":
+		fmt.print(engine.generate_shell_init(opts, alloc))
+	case "hermes":
+		fmt.print(engine.generate_hermes_config(opts, alloc))
+	case "claude":
+		if cfg.init_write {
+			home, hok := os.lookup_env("HOME", alloc)
+			if !hok || len(home) == 0 {
+				fmt.eprintln("Erro: variável HOME não definida")
+				return
+			}
+			script_path, snippet_path, snippet_json, ok := engine.install_claude_hook(home, opts, alloc)
+			if !ok {
+				fmt.eprintln("Erro: falha ao gravar scripts de hook")
+				return
+			}
+			fmt.printfln("Hook instalado em:  %s", script_path)
+			fmt.printfln("Snippet salvo em:   %s", snippet_path)
+			fmt.println("\nAdicione o trecho abaixo em ~/.claude/settings.json:")
+			fmt.print(snippet_json)
+		} else {
+			fmt.println("# Preview do hook Claude Code (use `-g` ou `-write` para instalar em ~/.local/share/context-engine/hooks/)")
+			fmt.println("\n--- ce-hook.sh ---")
+			fmt.print(engine.generate_hook_wrapper_script(opts, alloc))
+			fmt.println("\n--- ~/.claude/settings.json snippet ---")
+			fmt.print(engine.generate_claude_settings_snippet("~/.local/share/context-engine/hooks/ce-hook.sh", alloc))
+		}
+	case:
+		fmt.eprintfln("Alvo desconhecido '%s'. Use: claude, hermes ou shell.", cfg.init_target)
 	}
 }
 
@@ -293,6 +763,12 @@ main :: proc() {
 		print_help()
 	case "chat":
 		run_chat(cfg)
+	case "filter":
+		run_filter(cfg)
+	case "gain":
+		run_gain(cfg)
+	case "init":
+		run_init(cfg)
 	case "serve":
 		run_serve(cfg)
 	case:

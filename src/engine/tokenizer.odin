@@ -184,21 +184,32 @@ count_tokens :: proc(t: ^Tokenizer, text: string) -> u32 {
 // Retorna o id e a largura consumida.
 @(private)
 match_token :: proc(t: ^Tokenizer, s: string) -> (id: u32, width: int) {
-	// Dois primeiros passos via tabelas diretas; demais via busca binária.
+	// Primeiro passo via tabela direta de 1 byte.
 	node := t.root_next[s[0]]
-	start := 1
-	if len(s) >= 2 {
-		if node2 := t.root2_next[u32(s[0]) << 8 | u32(s[1])]; node2 != 0 {
-			node = node2
-			start = 2
-		}
-	}
 	if node == 0 {
 		// Fallback: byte único com id = valor do byte.
 		return u32(s[0]), 1
 	}
+
+	// Preserva o melhor match de profundidade 1 ANTES de saltar para o nível 2:
+	// se o prefixo de 2 bytes existir na trie mas não for terminal (NO_TOKEN) e
+	// o 3º byte falhar, não perdemos o token_id válido de 1 byte (evita emissão
+	// errada do valor ASCII bruto colidindo com ranks reais do vocabulário).
 	best_id := t.nodes[node].token_id
-	best_len := start
+	best_len := 1
+	start := 1
+
+	if len(s) >= 2 {
+		if node2 := t.root2_next[u32(s[0]) << 8 | u32(s[1])]; node2 != 0 {
+			node = node2
+			start = 2
+			if t.nodes[node2].token_id != NO_TOKEN {
+				best_id = t.nodes[node2].token_id
+				best_len = 2
+			}
+		}
+	}
+
 	for i in start ..< len(s) {
 		next, ok := trie_step(t, node, s[i])
 		if !ok {

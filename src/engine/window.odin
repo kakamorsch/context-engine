@@ -5,6 +5,29 @@ import "core:mem"
 import "core:slice"
 import "core:strings"
 
+// Ajusta um índice de fim de slice para nunca cortar no meio de um caractere UTF-8.
+@(private)
+snap_utf8_end :: proc(s: string, pos: int) -> int {
+	p := pos
+	if p >= len(s) {
+		return len(s)
+	}
+	for p > 0 && (s[p] & 0xC0) == 0x80 {
+		p -= 1
+	}
+	return p
+}
+
+// Ajusta um índice de início de slice para nunca começar num byte de continuação UTF-8.
+@(private)
+snap_utf8_start :: proc(s: string, pos: int) -> int {
+	p := pos
+	for p < len(s) && (s[p] & 0xC0) == 0x80 {
+		p += 1
+	}
+	return p
+}
+
 // Trunca o conteúdo de uma saída de ferramenta se exceder max_tokens,
 // preservando o início (head) e o final (tail) com marcador central explicativo.
 truncate_tool_output :: proc(
@@ -21,7 +44,7 @@ truncate_tool_output :: proc(
 		return content
 	}
 
-	marker_str := fmt.tprintf("\n\n[... %d tokens truncados ...]\n\n", t_count - max_tokens)
+	marker_str := fmt.aprintf("\n\n[... %d tokens truncados ...]\n\n", t_count - max_tokens, allocator = allocator)
 	marker_tokens := int(count_tokens(tok, marker_str))
 
 	available := max_tokens - marker_tokens
@@ -37,7 +60,7 @@ truncate_tool_output :: proc(
 				bytes += width
 				seen += 1
 			}
-			return strings.clone(content[:bytes], allocator)
+			return strings.clone(content[:snap_utf8_end(content, bytes)], allocator)
 		}
 		marker_str = short_marker
 	}
@@ -52,6 +75,7 @@ truncate_tool_output :: proc(
 		head_bytes += width
 		tokens_seen += 1
 	}
+	head_bytes = snap_utf8_end(content, head_bytes)
 
 	skip_tokens := t_count - tail_target
 	tail_bytes := 0
@@ -60,6 +84,76 @@ truncate_tool_output :: proc(
 		_, width := match_token(tok, content[tail_bytes:])
 		tail_bytes += width
 		tokens_seen += 1
+	}
+	tail_bytes = snap_utf8_start(content, tail_bytes)
+
+	// Estratégia 4 (RTK-inspired): se houver linhas de erro/falha no trecho
+	// intermediário descartado e orçamento suficiente (>= 80 tokens), preserva
+	// um extrato de alto sinal do meio (30% head / 35% erros / 35% tail).
+	if available >= 80 && tail_bytes > head_bytes {
+		mid_slice := content[head_bytes:tail_bytes]
+		err_b := strings.builder_make(allocator)
+		err_budget := (available * 35) / 100
+		err_tokens_used := 0
+		has_errors := false
+
+		line_start := 0
+		for i := 0; i <= len(mid_slice); i += 1 {
+			if i == len(mid_slice) || mid_slice[i] == '\n' {
+				line := mid_slice[line_start:i]
+				line_start = i + 1
+				if is_high_signal_error_line(line) {
+					lt := int(count_tokens(tok, line)) + 1
+					if err_tokens_used + lt <= err_budget {
+						if has_errors {
+							strings.write_byte(&err_b, '\n')
+						}
+						strings.write_string(&err_b, line)
+						err_tokens_used += lt
+						has_errors = true
+					}
+				}
+			}
+		}
+
+		if has_errors {
+			err_header := "\n[... linhas de erro preservadas do trecho truncado ...]\n"
+			extra_overhead := int(count_tokens(tok, err_header)) + err_tokens_used
+			rem := available - extra_overhead
+			if rem > 8 {
+				h_target := rem / 2
+				t_target := rem - h_target
+
+				hb := 0
+				ts := 0
+				for hb < len(content) && ts < h_target {
+					_, width := match_token(tok, content[hb:])
+					hb += width
+					ts += 1
+				}
+				hb = snap_utf8_end(content, hb)
+
+				sk := t_count - t_target
+				tb := 0
+				ts = 0
+				for tb < len(content) && ts < sk {
+					_, width := match_token(tok, content[tb:])
+					tb += width
+					ts += 1
+				}
+				tb = snap_utf8_start(content, tb)
+
+				b := strings.builder_make(allocator)
+				strings.write_string(&b, content[:hb])
+				strings.write_string(&b, err_header)
+				strings.write_string(&b, strings.to_string(err_b))
+				strings.write_string(&b, marker_str)
+				if tb < len(content) {
+					strings.write_string(&b, content[tb:])
+				}
+				return strings.to_string(b)
+			}
+		}
 	}
 
 	b := strings.builder_make(allocator)
