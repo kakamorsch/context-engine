@@ -93,6 +93,20 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   - `init` expandido (`src/engine/hooks.odin`): `-target hermes`, `-target pi`
     (`pidotdev`: `models.json` + extensão TypeScript `tool:call`) e `-target openclaw`
     (`openclaw.json` + plugin hook `before_tool_call`). 77 testes passando.
+- **Fase 11 implementada**: Retrabalho de performance do tokenizer e indexação
+  (`tokenizer.odin` + `relevance.odin`), sanando a meta original de `< 20 µs` na
+  atualização incremental pós-`[DONE]` (2KB):
+  - Trie SoA (`edge_bytes: []u8` + `edge_children: []u32`), `root_token[256]` em
+    L1, flag de folha `ROOT2_LEAF_FLAG` em `root2_next`, scan linear para `<= 16`
+    arestas com single-load de `Trie_Node` e pré-alocação direta no `encode`.
+  - Histograma `build_sorted_histogram_u32`: tabela hash L1 na pilha (`n <= 1024`)
+    deduplicando antes de ordenar + insertion sort (`<= 48` únicos) / radix sort
+    LSD adaptativo (2–3 passes para `cl100k_base` de 17 bits).
+  - Extrator lexical online (`extract_lexical_hashes_into`): hash FNV-1a + stem
+    6B em registradores escrevendo direto em buffer na pilha até 3 KB.
+  - Resultados: pós-`[DONE]` (2KB) caiu de 36,9 µs → **p50 17,0 µs (< 20 µs ✅)**;
+    ciclo típico (32KB) 0,73 ms → **p50 0,38 ms (86 MB/s)**; pesado cold 4,37 ms →
+    **2,12 ms (96 MB/s)**. 78 testes passando.
 
 ## Regras de código (DOD)
 

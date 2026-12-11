@@ -25,34 +25,188 @@ Term_Stats :: struct {
 	entity_salience: f32,   // [0..1] densidade de entidades críticas (CONST_NAME, IPs, atribuições)
 }
 
-// Ordena uma cópia dos tokens e faz run-length encoding.
-// A cópia é o único custo extra por mensagem; vive na arena da requisição.
-// A ordenação usa radix sort LSD local: slice.sort (smoothsort) tem uma
-// chamada indireta por comparação, ~4x mais lento para u32 neste volume.
+@(private)
+Term_Pair :: struct {
+	id:    u32,
+	count: u32,
+}
+
+// Insertion sort inline para conjuntos pequenos de termos únicos (n <= 48).
+@(private)
+insertion_sort_pairs :: proc(pairs: []Term_Pair) {
+	#no_bounds_check for i := 1; i < len(pairs); i += 1 {
+		key := pairs[i]
+		j := i - 1
+		for j >= 0 && pairs[j].id > key.id {
+			pairs[j + 1] = pairs[j]
+			j -= 1
+		}
+		pairs[j + 1] = key
+	}
+}
+
+// Radix sort LSD adaptativo para []Term_Pair: executa apenas os passes necessários
+// conforme `max_id` (2 passes <= 65k, 3 passes <= 16M — cobre 100% do cl100k_base!).
+@(private)
+radix_sort_pairs :: proc(data, scratch: []Term_Pair, max_id: u32) {
+	passes := 4
+	if max_id <= 0xFFFF {
+		passes = 2
+	} else if max_id <= 0xFFFFFF {
+		passes = 3
+	}
+	src, dst := data, scratch
+	#no_bounds_check for pass in 0 ..< passes {
+		shift := u32(pass * 8)
+		count: [256]u32
+		for p in src {
+			count[(p.id >> shift) & 0xFF] += 1
+		}
+		sum: u32 = 0
+		for i in 0 ..< 256 {
+			c := count[i]
+			count[i] = sum
+			sum += c
+		}
+		for p in src {
+			digit := (p.id >> shift) & 0xFF
+			dst[count[digit]] = p
+			count[digit] += 1
+		}
+		src, dst = dst, src
+	}
+	// Se número ímpar de passes (3), resultado está em `scratch`; copia de volta para `data`.
+	if passes & 1 == 1 {
+		copy(data, scratch)
+	}
+}
+
+// Constrói histograma (ids ordenados, counts paralelos) com fast-path L1 em pilha
+// para até 1024 entradas (deduplica antes de ordenar, evitando 4 passes de radix
+// sobre duplicatas). Para volumes maiores, cai no radix sort adaptativo na arena.
+@(private)
+build_sorted_histogram_u32 :: proc(
+	tokens: []u32,
+	allocator: mem.Allocator,
+) -> (ids: []u32, counts: []u32) {
+	n := len(tokens)
+	if n == 0 {
+		return nil, nil
+	}
+
+	if n <= 1024 {
+		// Escolhe menor potência de 2 >= 2*n (mantém load factor <= 0.5 em L1)
+		cap_sz: u32 = 128
+		shift: u32 = 25 // 32 - 7
+		if n > 256 {
+			cap_sz = 2048
+			shift = 21
+		} else if n > 64 {
+			cap_sz = 512
+			shift = 23
+		}
+		mask := cap_sz - 1
+
+		keys: [2048]u32 = ---
+		vals: [2048]u32 = ---
+		mem.zero(&vals[0], int(cap_sz) * size_of(u32))
+
+		pairs: [1024]Term_Pair = ---
+		uniq_slots: [1024]u16 = ---
+		n_uniq := 0
+		max_id: u32 = 0
+
+		#no_bounds_check for i := 0; i < n; i += 1 {
+			v := tokens[i]
+			slot := (v * 2654435761) >> shift
+			for {
+				c := vals[slot]
+				if c == 0 {
+					keys[slot] = v
+					vals[slot] = 1
+					uniq_slots[n_uniq] = u16(slot)
+					n_uniq += 1
+					if v > max_id {
+						max_id = v
+					}
+					break
+				}
+				if keys[slot] == v {
+					vals[slot] = c + 1
+					break
+				}
+				slot = (slot + 1) & mask
+			}
+		}
+
+		#no_bounds_check for i := 0; i < n_uniq; i += 1 {
+			sl := uniq_slots[i]
+			pairs[i] = Term_Pair{id = keys[sl], count = vals[sl]}
+		}
+
+		p_slice := pairs[:n_uniq]
+		if n_uniq <= 48 {
+			insertion_sort_pairs(p_slice)
+		} else {
+			p_scratch: [1024]Term_Pair = ---
+			radix_sort_pairs(p_slice, p_scratch[:n_uniq], max_id)
+		}
+
+		ids = make([]u32, n_uniq, allocator)
+		counts = make([]u32, n_uniq, allocator)
+		#no_bounds_check for i := 0; i < n_uniq; i += 1 {
+			ids[i] = p_slice[i].id
+			counts[i] = p_slice[i].count
+		}
+		return ids, counts
+	}
+
+	// Caminho geral (> 1024 tokens): radix sort adaptativo na arena + RLE
+	sorted := make([]u32, n, allocator)
+	max_id: u32 = 0
+	#no_bounds_check for i := 0; i < n; i += 1 {
+		v := tokens[i]
+		sorted[i] = v
+		if v > max_id {
+			max_id = v
+		}
+	}
+	scratch := make([]u32, n, allocator)
+	radix_sort_u32_adaptive(sorted, scratch, max_id)
+
+	// Conta únicos em 1 passada para alocar exatamente o tamanho final
+	n_uniq := 1
+	#no_bounds_check for i := 1; i < n; i += 1 {
+		if sorted[i] != sorted[i - 1] {
+			n_uniq += 1
+		}
+	}
+	ids = make([]u32, n_uniq, allocator)
+	counts = make([]u32, n_uniq, allocator)
+	w := 0
+	run: u32 = 1
+	#no_bounds_check for i := 1; i < n; i += 1 {
+		if sorted[i] == sorted[i - 1] {
+			run += 1
+		} else {
+			ids[w] = sorted[i - 1]
+			counts[w] = run
+			w += 1
+			run = 1
+		}
+	}
+	ids[w] = sorted[n - 1]
+	counts[w] = run
+	return ids, counts
+}
+
+// Constrói o histograma TF de uma fatia de tokens (alocado na arena).
 term_stats_build :: proc(tokens: []u32, allocator: mem.Allocator) -> Term_Stats {
 	if len(tokens) == 0 {
 		return {}
 	}
-	sorted := make([]u32, len(tokens), allocator)
-	copy(sorted, tokens)
-	scratch := make([]u32, len(tokens), allocator)
-	radix_sort_u32(sorted, scratch)
-
-	ids := make([dynamic]u32, 0, 64, allocator)
-	counts := make([dynamic]u32, 0, 64, allocator)
-	run: u32 = 1
-	for i in 1 ..< len(sorted) {
-		if sorted[i] == sorted[i - 1] {
-			run += 1
-		} else {
-			append(&ids, sorted[i - 1])
-			append(&counts, run)
-			run = 1
-		}
-	}
-	append(&ids, sorted[len(sorted) - 1])
-	append(&counts, run)
-	return Term_Stats{ids = ids[:], counts = counts[:], total = u32(len(tokens))}
+	ids, counts := build_sorted_histogram_u32(tokens, allocator)
+	return Term_Stats{ids = ids, counts = counts, total = u32(len(tokens))}
 }
 
 // TF de um termo via busca binária nos ids ordenados.
@@ -320,6 +474,206 @@ append_bilingual_synonyms :: proc(word: string, out_hashes: ^[dynamic]u32) {
 	}
 }
 
+// Extrator lexical online de passagem única (sem buffer de palavra, FNV-1a em registrador)
+// escrevendo diretamente em um slice pré-alocado `out_buf` (pilha ou arena, zero append).
+@(private)
+extract_lexical_hashes_into :: proc(
+	text: string,
+	out_buf: []u32,
+) -> (count: int, entity_salience: f32) {
+	n := len(text)
+	if n == 0 || len(out_buf) == 0 {
+		return 0, 0
+	}
+
+	cap_out := len(out_buf)
+	h: u32 = 2166136261
+	stem_h: u32 = 0
+	wlen := 0
+	upper_run_segments := 0
+	cur_seg_all_upper := true
+	cur_seg_has_alpha := false
+	critical_signals := 0
+	ipv4_dots := 0
+	in_digits := false
+
+	i := 0
+	#no_bounds_check for i < n {
+		c := text[i]
+
+		// Fast-path: ASCII minúscula (maioria absoluta dos bytes em texto/código)
+		if c >= 'a' && c <= 'z' {
+			in_digits = false
+			ipv4_dots = 0
+			cur_seg_all_upper = false
+			cur_seg_has_alpha = true
+			if wlen < 64 {
+				h = (h ~ u32(c)) * 16777619
+				wlen += 1
+				if wlen == 6 {
+					stem_h = (h & 0x7FFFFFFF) | 0x80000000
+				}
+			}
+			i += 1
+			continue
+		}
+
+		// Fast-path: espaço / delimitador comum
+		if c == ' ' || c == '\n' || c == '\t' || c == ',' || c == ';' || c == '(' || c == ')' {
+			in_digits = false
+			ipv4_dots = 0
+			if wlen >= 2 {
+				if cur_seg_all_upper && cur_seg_has_alpha && upper_run_segments >= 1 {
+					critical_signals += 2
+				}
+				if count < cap_out {
+					out_buf[count] = h & 0x7FFFFFFF
+					count += 1
+				}
+				if wlen >= 7 && count < cap_out {
+					out_buf[count] = stem_h
+					count += 1
+				}
+			}
+			wlen = 0
+			h = 2166136261
+			upper_run_segments = 0
+			cur_seg_all_upper = true
+			cur_seg_has_alpha = false
+			i += 1
+			continue
+		}
+
+		if c >= '0' && c <= '9' {
+			in_digits = true
+			if wlen < 64 {
+				h = (h ~ u32(c)) * 16777619
+				wlen += 1
+				if wlen == 6 {
+					stem_h = (h & 0x7FFFFFFF) | 0x80000000
+				}
+			}
+			i += 1
+			continue
+		}
+
+		if c >= 'A' && c <= 'Z' {
+			in_digits = false
+			ipv4_dots = 0
+			if wlen > 0 && i > 0 && text[i - 1] >= 'a' && text[i - 1] <= 'z' {
+				if wlen >= 2 {
+					if count < cap_out {
+						out_buf[count] = h & 0x7FFFFFFF
+						count += 1
+					}
+					if wlen >= 7 && count < cap_out {
+						out_buf[count] = stem_h
+						count += 1
+					}
+				}
+				wlen = 0
+				h = 2166136261
+				cur_seg_all_upper = true
+				cur_seg_has_alpha = false
+			}
+			cur_seg_has_alpha = true
+			if wlen < 64 {
+				h = (h ~ u32(c + 32)) * 16777619
+				wlen += 1
+				if wlen == 6 {
+					stem_h = (h & 0x7FFFFFFF) | 0x80000000
+				}
+			}
+			i += 1
+			continue
+		}
+
+		if c == '.' && in_digits {
+			ipv4_dots += 1
+			if ipv4_dots == 3 {
+				critical_signals += 2
+			}
+			in_digits = false
+		} else {
+			in_digits = false
+			ipv4_dots = 0
+		}
+
+		if c == 0xC3 && i + 1 < n {
+			folded := fold_utf8_c3(text[i + 1])
+			if folded != 0 {
+				cur_seg_all_upper = false
+				cur_seg_has_alpha = true
+				if wlen < 64 {
+					h = (h ~ u32(folded)) * 16777619
+					wlen += 1
+					if wlen == 6 {
+						stem_h = (h & 0x7FFFFFFF) | 0x80000000
+					}
+				}
+				i += 2
+				continue
+			}
+		}
+
+		if wlen > 0 {
+			if cur_seg_all_upper && cur_seg_has_alpha && wlen >= 2 {
+				if c == '_' {
+					upper_run_segments += 1
+				} else if upper_run_segments >= 1 {
+					critical_signals += 2
+					upper_run_segments = 0
+				}
+			} else {
+				upper_run_segments = 0
+			}
+			if wlen >= 2 {
+				if count < cap_out {
+					out_buf[count] = h & 0x7FFFFFFF
+					count += 1
+				}
+				if wlen >= 7 && count < cap_out {
+					out_buf[count] = stem_h
+					count += 1
+				}
+			}
+			wlen = 0
+			h = 2166136261
+		} else if c != '_' {
+			upper_run_segments = 0
+		}
+		if c == '=' && critical_signals > 0 {
+			critical_signals += 1
+		}
+		cur_seg_all_upper = true
+		cur_seg_has_alpha = false
+		i += 1
+	}
+
+	if wlen >= 2 {
+		if cur_seg_all_upper && cur_seg_has_alpha && upper_run_segments >= 1 {
+			critical_signals += 2
+		}
+		if count < cap_out {
+			out_buf[count] = h & 0x7FFFFFFF
+			count += 1
+		}
+		if wlen >= 7 && count < cap_out {
+			out_buf[count] = stem_h
+			count += 1
+		}
+	}
+
+	if critical_signals == 0 {
+		return count, 0
+	}
+	sal := f32(critical_signals) / 6.0
+	if sal > 1.0 {
+		sal = 1.0
+	}
+	return count, sal
+}
+
 // Constrói Term_Stats enriquecido: BPE exato + índice lexical normalizado + entity_salience.
 term_stats_build_enriched :: proc(tokens: []u32, text: string, allocator: mem.Allocator) -> Term_Stats {
 	ts := term_stats_build(tokens, allocator)
@@ -327,33 +681,29 @@ term_stats_build_enriched :: proc(tokens: []u32, text: string, allocator: mem.Al
 		return ts
 	}
 
-	hashes := make([dynamic]u32, 0, len(text) / 6 + 8, allocator)
-	ts.entity_salience = extract_lexical_terms(text, &hashes, false)
-	if len(hashes) == 0 {
+	// Em textos <= 3KB (máximo teórico <= 2048 hashes), usa buffer na pilha em L1
+	// sem nenhuma alocação intermediária na arena.
+	if len(text) <= 3072 {
+		stack_hashes: [2048]u32 = ---
+		hcount, sal := extract_lexical_hashes_into(text, stack_hashes[:])
+		ts.entity_salience = sal
+		if hcount == 0 {
+			return ts
+		}
+		ts.norm_ids, ts.norm_counts = build_sorted_histogram_u32(stack_hashes[:hcount], allocator)
+		ts.norm_total = u32(hcount)
 		return ts
 	}
 
-	scratch := make([]u32, len(hashes), allocator)
-	radix_sort_u32(hashes[:], scratch)
-
-	nids := make([dynamic]u32, 0, min(len(hashes), 64), allocator)
-	ncounts := make([dynamic]u32, 0, min(len(hashes), 64), allocator)
-	run: u32 = 1
-	for i in 1 ..< len(hashes) {
-		if hashes[i] == hashes[i - 1] {
-			run += 1
-		} else {
-			append(&nids, hashes[i - 1])
-			append(&ncounts, run)
-			run = 1
-		}
+	// Textos maiores: pior caso ~2 hashes por 3 bytes -> 1 alocação exata na arena
+	buf := make([]u32, len(text), allocator)
+	hcount, sal := extract_lexical_hashes_into(text, buf)
+	ts.entity_salience = sal
+	if hcount == 0 {
+		return ts
 	}
-	append(&nids, hashes[len(hashes) - 1])
-	append(&ncounts, run)
-
-	ts.norm_ids = nids[:]
-	ts.norm_counts = ncounts[:]
-	ts.norm_total = u32(len(hashes))
+	ts.norm_ids, ts.norm_counts = build_sorted_histogram_u32(buf[:hcount], allocator)
+	ts.norm_total = u32(hcount)
 	return ts
 }
 
@@ -515,12 +865,18 @@ final_score :: proc(s: Message_Score, alpha := RECENCY_ALPHA) -> f32 {
 	return (1 - alpha) * s.statistical_score + alpha * s.recency_weight
 }
 
-// Radix sort LSD de 4 passes (8 bits/pass) para []u32, in-place em `data`.
-// Estável, O(4n), sem comparador indireto. `scratch` deve ter len >= len(data).
+// Radix sort LSD adaptativo (2, 3 ou 4 passes de 8 bits) para []u32, in-place em `data`.
+// Estável, sem comparador indireto. `scratch` deve ter len >= len(data).
 @(private)
-radix_sort_u32 :: proc(data, scratch: []u32) {
+radix_sort_u32_adaptive :: proc(data, scratch: []u32, max_v: u32) {
+	passes := 4
+	if max_v <= 0xFFFF {
+		passes = 2
+	} else if max_v <= 0xFFFFFF {
+		passes = 3
+	}
 	src, dst := data, scratch
-	for pass in 0 ..< 4 {
+	#no_bounds_check for pass in 0 ..< passes {
 		shift := u32(pass * 8)
 		count: [256]u32
 		for v in src {
@@ -539,5 +895,12 @@ radix_sort_u32 :: proc(data, scratch: []u32) {
 		}
 		src, dst = dst, src
 	}
-	// 4 passes (par): o resultado termina em `data`.
+	if passes & 1 == 1 {
+		copy(data, scratch)
+	}
+}
+
+@(private)
+radix_sort_u32 :: proc(data, scratch: []u32) {
+	radix_sort_u32_adaptive(data, scratch, 0xFFFFFFFF)
 }

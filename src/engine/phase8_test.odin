@@ -14,23 +14,31 @@ test_tokenizer_root2_non_terminal_preserves_level1_id :: proc(t: ^testing.T) {
 	//   "abc" -> token_id = 500
 	tok: Tokenizer
 	tok.nodes = make([]Trie_Node, 4)
-	tok.edges = make([]Trie_Edge, 3)
+	tok.edge_bytes = make([]u8, 3)
+	tok.edge_children = make([]u32, 3)
 	tok.root2_next = make([]u32, 65536)
+	for i in 0 ..< 256 {
+		tok.root_token[i] = NO_TOKEN
+	}
 	defer tokenizer_destroy(&tok)
 
 	// nó 0 (raiz) -> 'a' (nó 1)
 	tok.nodes[0] = Trie_Node{edge_start = 0, edge_count = 1, token_id = NO_TOKEN}
-	tok.edges[0] = Trie_Edge{byte = 'a', child = 1}
+	tok.edge_bytes[0] = 'a'
+	tok.edge_children[0] = 1
 	tok.root_next['a'] = 1
+	tok.root_token['a'] = 64
 
 	// nó 1 ("a", token_id=64) -> 'b' (nó 2)
 	tok.nodes[1] = Trie_Node{edge_start = 1, edge_count = 1, token_id = 64}
-	tok.edges[1] = Trie_Edge{byte = 'b', child = 2}
+	tok.edge_bytes[1] = 'b'
+	tok.edge_children[1] = 2
 	tok.root2_next[u32('a') << 8 | u32('b')] = 2
 
 	// nó 2 ("ab", NO_TOKEN) -> 'c' (nó 3)
 	tok.nodes[2] = Trie_Node{edge_start = 2, edge_count = 1, token_id = NO_TOKEN}
-	tok.edges[2] = Trie_Edge{byte = 'c', child = 3}
+	tok.edge_bytes[2] = 'c'
+	tok.edge_children[2] = 3
 
 	// nó 3 ("abc", token_id=500)
 	tok.nodes[3] = Trie_Node{edge_start = 0, edge_count = 0, token_id = 500}

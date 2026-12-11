@@ -4,7 +4,7 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1–10 implementadas
+## Status: Fases 1–11 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -18,6 +18,7 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 | 8 | Redução de perda de contexto (Tokenizer/BM25 lexical + PT↔EN), filtros `code`/`infra`/`linter` & `init` hooks | ✅ |
 | 9 | Cache incremental de tokenização (`Message_Cache`), wrapper `run` & auditoria `discover` | ✅ |
 | 10 | Proxy multi-thread concorrente, `/v1/models`, regras declarativas (`rules.odin`) & integrações Hermes / pi.dev / OpenClaw | ✅ |
+| 11 | Retrabalho de performance do Tokenizer SoA + histograma L1 + extrator lexical online (`< 20 µs` em 2 KB) | ✅ |
 
 ## Componentes
 
@@ -157,6 +158,13 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 - **Integrações Nativas: Hermes, pi.dev (`pidotdev`) e OpenClaw** (`src/engine/hooks.odin`, `main.odin`) —
   `context-engine init -target <hermes|pi|pidotdev|openclaw|claude|shell> [-g]` gera tanto as configurações de provider proxy OpenAI-compatible (`~/.hermes/config.yaml`, `~/.pi/agent/models.json`, `~/.openclaw/openclaw.json`) quanto as extensões/hooks TypeScript nativos (`tool:call` no pi.dev e `before_tool_call` no OpenClaw).
 
+**Fase 11**
+- **Retrabalho do Tokenizer & Pipeline de Indexação** (`src/engine/tokenizer.odin`, `relevance.odin`) —
+  - Arestas da trie convertidas para SoA (`edge_bytes: []u8` compacto de 1 byte/aresta + `edge_children: []u32`), `root_token: [256]i32` residente em L1, flag de folha `ROOT2_LEAF_FLAG` empacotada diretamente em `root2_next` (retorno O(1) para tokens folha de 2 bytes sem tocar em `nodes`), varredura linear para nós com `<= 16` arestas e pré-alocação direta no `encode`.
+  - Histograma TF (`build_sorted_histogram_u32`): deduplicação em tabela hash L1 na pilha antes de ordenar + insertion sort (`<= 48` únicos) / radix sort LSD adaptativo (2 ou 3 passes para IDs `cl100k_base` de 17 bits, eliminando o 4º passe ocioso).
+  - Extrator lexical online (`extract_lexical_hashes_into`): hash FNV-1a e stem de 6 bytes computados em registradores em passagem única sobre buffer na pilha (zero buffer de palavra e zero alocação intermediária até 3 KB).
+  - Resultado: atualização incremental pós-`[DONE]` (2 KB) cai de **~36,9 µs** (e 26 µs na Fase 4 original) para **p50 ~17,0 µs** (**meta `< 20 µs` atingida ✅**), e o ciclo típico (32 KB) cai para **p50 ~0,38 ms (86 MB/s)**.
+
 
 ## Decisão TOON vs TRON (medida no payload real)
 
@@ -260,7 +268,7 @@ eval "$(./context-engine init -target shell)"
 ### Testes e Benchmarks
 
 ```sh
-odin test src/engine        # 77 testes (core:testing)
+odin test src/engine        # 78 testes (core:testing)
 odin run bench -o:speed     # benchmark de latência + serialização + streaming + filtros + cache incremental
 ```
 
@@ -273,47 +281,36 @@ CE_TEST_HTTPS=1 CE_TEST_URL=https://postman-echo.com/post odin test src/engine \
 
 ## Baseline de benchmark
 
-Medido em x86_64 (CachyOS, Odin dev-2026-08, `-o:speed`), 1000 iterações,
-ciclo completo (arena + encode BPE + TF + BM25 + window):
+Medido em x86_64 (CachyOS, Odin `dev-2026-10`, `-o:speed`), 1000 iterações,
+ciclo completo (arena + encode BPE + índice lexical + TF + BM25 + window):
 
-| Cenário | Carga/ciclo | p50 | p99 | Throughput |
-|---|---|---|---|---|
-| típico | 16 msgs (~32KB) | ~0,47 ms | ~0,62 ms | ~69 MB/s |
-| pesado | 100 msgs (~200KB) | ~2,9 ms | ~3,1 ms | ~71 MB/s |
+| Cenário | Carga/ciclo | p50 | p99 | Throughput | Meta |
+|---|---|---|---|---|---|
+| típico (cold, índice duplo BPE + lexical) | 16 msgs (~32KB) | **~0,38 ms** | **~0,51 ms** | **~86 MB/s** | < 1 ms ✅ |
+| pesado sem cache (cold, piores casos) | 100 msgs (~200KB) | ~2,12 ms | ~2,16 ms | ~96 MB/s | — |
+| **pesado incremental (`Message_Cache`, 99% hit)** | 100 msgs (~200KB) | **~0,45 ms** | **~0,55 ms** | — | < 1 ms ✅ |
 
-A meta de **< 1ms/ciclo** é atingida no cenário típico. O cenário pesado
-(reprocessar ~50k tokens de contexto a cada request) fica acima da meta por
-conta do volume bruto; a resposta arquitetural prevista é tokenização
-incremental (só a mensagem nova de cada turno passa pelo BPE), mantendo o
-custo real por request na casa das dezenas de microssegundos. O custo de
-`rank_messages`+`window_enforce` por turno é ~13µs para 16 mensagens.
+Evolução do tokenizador & TF (cenário pesado 200 KB):
+- Fase 1 (mapa de hashes): 236 ms → trie plana: 2,1 ms → tabelas diretas 2 níveis (1,6 ms só BPE)
+- Fase 8 (+ índice lexical normalizado + entity salience): 4,37 ms (ciclo completo)
+- Fase 11 (trie SoA `edge_bytes` + `ROOT2_LEAF_FLAG` + `root_token` L1 + histograma L1 + radix adaptativo + extrator lexical online): **2,12 ms** cold (**2× mais rápido**) e **0,45 ms** incremental com `Message_Cache` (**9,5× mais rápido**).
 
-Evolução do tokenizador: greedy via mapa de hashes (236ms) → trie plana
-(2,1ms) → tabelas diretas nos 2 primeiros níveis (1,6ms pesado). Evolução do
-TF por mensagem: smoothsort da stdlib (14,3µs/msg) → radix sort LSD (7,9µs/msg).
-
-Baseline da Fase 4 (mesma máquina, `-o:speed`):
+Baseline da Fase 4 (atualizado após retrabalho da Fase 11, `-o:speed`):
 
 | Métrica | Medido | Meta |
 |---|---|---|
-| Parser SSE (stream 268KB em chunks de 4KB) | p50 ~370µs (~740 MB/s) | nunca ser gargalo de rede ✅ |
-| Atualização incremental pós-`[DONE]` (resposta 2KB) | p50 ~26µs | < 20µs (ver nota) |
-| Overhead de TTFT (pipeline − socket cru, loopback) | ~2µs | < 100µs ✅ |
+| Parser SSE (stream 268KB em chunks de 4KB) | p50 ~413 µs (~666 MB/s) | nunca ser gargalo de rede ✅ |
+| **Atualização incremental pós-`[DONE]` (resposta 2KB)** | **p50 ~17,0 µs** / p99 ~21,1 µs | **< 20 µs ✅** |
+| Overhead de TTFT (pipeline − socket cru, loopback) | ~3,0 µs | < 100 µs ✅ |
 
-Nota: a meta de 20µs da atualização incremental assumia BPE de resposta
-típica < 10µs; nesta máquina o `encode` de 2KB custa ~17µs e o
-`term_stats_build` ~8µs (26µs total). Ainda assim é ~5% do orçamento de 1ms
-por ciclo. Reduzi-la exigiria trabalho no tokenizador (Fase 1), fora do
-escopo desta fase.
+*(Antes da Fase 11, a atualização pós-`[DONE]` custava ~26 µs na Fase 4 e ~36,9 µs após o índice lexical da Fase 8; o retrabalho da Fase 11 trouxe o custo completo — BPE + TF + índice lexical + entity salience — para **p50 17,0 µs**, cumprindo a meta de `< 20 µs`.)*
 
-Baseline das Fases 7, 8 e 9 (mesma máquina, `-o:speed`):
+Baseline dos filtros determinísticos (Fases 7–8, mesma máquina, `-o:speed`):
 
 | Métrica | Medido |
 |---|---|
-| Ciclo típico c/ índice duplo BPE + lexical normalizado (16 msgs, 32KB) | **p50 ~0,73 ms / p99 ~0,80 ms** (meta < 1 ms ✅) |
-| **Pesado incremental c/ `Message_Cache`** (100 msgs, 200KB, 99% cache hit + rank + window) | **p50 ~0,48 ms / p99 ~0,54 ms** (**9× mais rápido**, meta < 1 ms ✅) |
-| Filtro determinístico (log de teste 18KB c/ ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~76 µs** / **p99 ~87 µs** |
-| Filtro de código (`src/engine/server.odin`, 23KB) | **6.681 → 1.259 tokens (−81,2%)**, **23.878 → 4.994 B**, **p50 ~99 µs** |
+| Filtro determinístico (log de teste 18KB c/ ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~79 µs** / **p99 ~87 µs** |
+| Filtro de código (`src/engine/server.odin`, 24KB) | **7.004 → 1.339 tokens (−80,9%)**, **25.084 → 5.301 B**, **p50 ~106 µs** |
 
 ## Layout
 

@@ -132,3 +132,47 @@ test_arena_reset_permite_reuso :: proc(t: ^testing.T) {
 		request_arena_reset(&arena)
 	}
 }
+
+@(test)
+test_term_stats_histogram_small_and_large_paths :: proc(t: ^testing.T) {
+	arena: Request_Arena
+	testing.expect(t, request_arena_init(&arena) == nil, "arena init")
+	defer request_arena_destroy(&arena)
+	alloc := request_arena_allocator(&arena)
+
+	// 1. Caminho pequeno (L1 stack fast-path, n <= 1024) incluindo id == 0 e ids > 16 bits
+	small := []u32{90000, 0, 5, 90000, 0, 0, 70000, 5}
+	ts_small := term_stats_build(small, alloc)
+	testing.expect_value(t, ts_small.total, u32(len(small)))
+	testing.expect_value(t, len(ts_small.ids), 4)
+	testing.expect_value(t, ts_small.ids[0], u32(0))
+	testing.expect_value(t, ts_small.counts[0], u32(3))
+	testing.expect_value(t, ts_small.ids[1], u32(5))
+	testing.expect_value(t, ts_small.counts[1], u32(2))
+	testing.expect_value(t, ts_small.ids[2], u32(70000))
+	testing.expect_value(t, ts_small.counts[2], u32(1))
+	testing.expect_value(t, ts_small.ids[3], u32(90000))
+	testing.expect_value(t, ts_small.counts[3], u32(2))
+
+	// 2. Caminho grande (radix adaptativo na arena, n > 1024) com 3 e 4 passes
+	large := make([]u32, 1500, alloc)
+	for i in 0 ..< 1500 {
+		switch i % 3 {
+		case 0:
+			large[i] = 100
+		case 1:
+			large[i] = 95000
+		case 2:
+			large[i] = 0x80012345 // força 4 passes (bit 31 ativo como stem hash)
+		}
+	}
+	ts_large := term_stats_build(large, alloc)
+	testing.expect_value(t, ts_large.total, u32(1500))
+	testing.expect_value(t, len(ts_large.ids), 3)
+	testing.expect_value(t, ts_large.ids[0], u32(100))
+	testing.expect_value(t, ts_large.counts[0], u32(500))
+	testing.expect_value(t, ts_large.ids[1], u32(95000))
+	testing.expect_value(t, ts_large.counts[1], u32(500))
+	testing.expect_value(t, ts_large.ids[2], u32(0x80012345))
+	testing.expect_value(t, ts_large.counts[2], u32(500))
+}

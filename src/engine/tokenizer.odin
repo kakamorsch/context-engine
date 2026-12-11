@@ -18,26 +18,32 @@ import "core:strings"
 // (O(max_token_len^2) por byte — medido: ~236ms para 200KB). A trie consome
 // um passo por byte do candidato (O(token_len) por posição).
 Tokenizer :: struct {
-	nodes:     []Trie_Node, // nó 0 é a raiz
-	edges:     []Trie_Edge, // arestas agrupadas por nó, ordenadas por byte
+	nodes:      []Trie_Node, // nó 0 é a raiz
+	// SoA para arestas: `edge_bytes` compacto (1 byte/aresta -> cabe em L2/L1)
+	// separado de `edge_children` (só lido quando o byte casa).
+	edge_bytes:    []u8,
+	edge_children: []u32,
 	// Primeiro nível da trie em tabela direta indexada por byte: elimina a
 	// busca binária mais larga (raiz tem ~256 arestas) de todo match.
 	// 0 = sem aresta (válido porque a raiz é o nó 0 e filhos são >= 1).
-	root_next: [256]u32,
-	// Segundo nível também direto (256KB, heap): pula a carga do nó de
-	// profundidade 1 e sua busca binária em todo match de >= 2 bytes.
-	root2_next: []u32, // 65536 entradas, indexado por u32(b0)<<8 | b1
+	root_next:  [256]u32,
+	// token_id de profundidade 1 em L1 (1KB): evita acesso aleatório a `nodes`
+	// na inicialização de `best_id` em cada token.
+	root_token: [256]i32,
+	// Segundo nível direto (256KB): indexado por u32(b0)<<8 | b1.
+	// Bit 31 == 1: nó FOLHA (edge_count == 0) com token válido — os bits 0..30
+	// contêm diretamente o `token_id`, retornando em O(1) sem tocar em `nodes`!
+	// Bit 31 == 0: índice do nó em `nodes` (0 = sem aresta).
+	root2_next: []u32,
 }
+
+ROOT2_LEAF_FLAG :: u32(0x80000000)
+ROOT2_ID_MASK   :: u32(0x7FFFFFFF)
 
 Trie_Node :: struct {
-	edge_start: u32, // início do range de arestas em `edges`
+	edge_start: u32, // início do range de arestas em `edge_bytes`/`edge_children`
 	edge_count: u32, // quantidade de arestas do nó
 	token_id:   i32, // id do token que termina neste nó, -1 se nenhum
-}
-
-Trie_Edge :: struct {
-	byte:  u8,
-	child: u32, // índice do nó filho em `nodes`
 }
 
 NO_TOKEN :: i32(-1)
@@ -96,48 +102,66 @@ tokenizer_load :: proc(path: string) -> (Tokenizer, bool) {
 		delete(token_bytes)
 	}
 
-	// Fase 2: achata o mapa em arrays planos ordenados por byte.
+	// Fase 2: achata o mapa em arrays planos SoA ordenados por byte.
 	Flat_Edge :: struct {
 		node:  u32,
-		edge:  Trie_Edge,
+		byte:  u8,
+		child: u32,
 	}
 	flat := make([dynamic]Flat_Edge, 0, len(children))
 	defer delete(flat)
 	for k, child in children {
-		append(&flat, Flat_Edge{node = k.node, edge = Trie_Edge{byte = k.byte, child = child}})
+		append(&flat, Flat_Edge{node = k.node, byte = k.byte, child = child})
 	}
 	slice.sort_by(flat[:], proc(a, b: Flat_Edge) -> bool {
 		if a.node != b.node {
 			return a.node < b.node
 		}
-		return a.edge.byte < b.edge.byte
+		return a.byte < b.byte
 	})
 
 	t: Tokenizer
 	t.nodes = make([]Trie_Node, len(node_token))
-	t.edges = make([]Trie_Edge, len(flat))
+	t.edge_bytes = make([]u8, len(flat))
+	t.edge_children = make([]u32, len(flat))
 	t.root2_next = make([]u32, 65536)
+	for i in 0 ..< 256 {
+		t.root_token[i] = NO_TOKEN
+	}
 	for i in 0 ..< len(node_token) {
 		t.nodes[i] = Trie_Node{token_id = node_token[i]}
 	}
 	for f, i in flat {
-		t.edges[i] = f.edge
+		t.edge_bytes[i] = f.byte
+		t.edge_children[i] = f.child
 		n := &t.nodes[f.node]
 		if n.edge_count == 0 {
 			n.edge_start = u32(i)
 		}
 		n.edge_count += 1
 		if f.node == 0 {
-			t.root_next[f.edge.byte] = f.edge.child
+			t.root_next[f.byte] = f.child
+			t.root_token[f.byte] = t.nodes[f.child].token_id
 		}
 	}
 	// Preenche a tabela de segundo nível a partir das arestas da raiz.
+	// Se o nó filho de profundidade 2 for folha (edge_count == 0) e tiver
+	// token válido, empacota direto `ROOT2_LEAF_FLAG | token_id`.
 	{
 		root := t.nodes[0]
-		for e0 in t.edges[root.edge_start:][:root.edge_count] {
-			mid := t.nodes[e0.child]
-			for e1 in t.edges[mid.edge_start:][:mid.edge_count] {
-				t.root2_next[u32(e0.byte) << 8 | u32(e1.byte)] = e1.child
+		for ei in root.edge_start ..< root.edge_start + root.edge_count {
+			b0 := t.edge_bytes[ei]
+			mid := t.nodes[t.edge_children[ei]]
+			for ej in mid.edge_start ..< mid.edge_start + mid.edge_count {
+				b1 := t.edge_bytes[ej]
+				child2 := t.edge_children[ej]
+				n2 := t.nodes[child2]
+				pair := u32(b0) << 8 | u32(b1)
+				if n2.edge_count == 0 && n2.token_id != NO_TOKEN {
+					t.root2_next[pair] = ROOT2_LEAF_FLAG | u32(n2.token_id)
+				} else {
+					t.root2_next[pair] = child2
+				}
 			}
 		}
 	}
@@ -147,20 +171,38 @@ tokenizer_load :: proc(path: string) -> (Tokenizer, bool) {
 // Libera os arrays da trie (apenas no shutdown do processo; nunca por requisição).
 tokenizer_destroy :: proc(t: ^Tokenizer) {
 	delete(t.nodes)
-	delete(t.edges)
+	delete(t.edge_bytes)
+	delete(t.edge_children)
 	delete(t.root2_next)
 }
 
 // Converte texto em fatia de ids de token, alocada no allocator dado
-// (a arena da requisição). Greedy longest-match: em cada posição, desce a
-// trie até onde for possível e emite o token mais longo encontrado.
-// Bytes sem nenhum match viram tokens de byte único com id igual ao valor
-// do byte — fallback determinístico que garante que qualquer entrada seja
-// tokenizável.
+// (a arena da requisição). Pré-aloca buffer exato para evitar realocações
+// de array dinâmico no caminho quente.
 encode :: proc(t: ^Tokenizer, text: string, allocator: mem.Allocator) -> []u32 {
-	tokens := make([dynamic]u32, 0, len(text) / 4 + 8, allocator)
+	n := len(text)
+	if n == 0 {
+		return nil
+	}
+	// Pior caso é 1 token/byte; em textos <= 32KB alocamos `n` direto na arena
+	// (bump-pointer O(1), zero crescimento dinâmico). Para textos maiores usamos
+	// array dinâmico com hint conservador.
+	if n <= 32 * 1024 {
+		out := make([]u32, n, allocator)
+		count := 0
+		i := 0
+		for i < n {
+			id, width := match_token(t, text[i:])
+			out[count] = id
+			count += 1
+			i += width
+		}
+		return out[:count]
+	}
+
+	tokens := make([dynamic]u32, 0, n / 3 + 16, allocator)
 	i := 0
-	for i < len(text) {
+	for i < n {
 		id, width := match_token(t, text[i:])
 		append(&tokens, id)
 		i += width
@@ -172,7 +214,8 @@ encode :: proc(t: ^Tokenizer, text: string, allocator: mem.Allocator) -> []u32 {
 count_tokens :: proc(t: ^Tokenizer, text: string) -> u32 {
 	count: u32 = 0
 	i := 0
-	for i < len(text) {
+	n := len(text)
+	for i < n {
 		_, width := match_token(t, text[i:])
 		count += 1
 		i += width
@@ -184,66 +227,90 @@ count_tokens :: proc(t: ^Tokenizer, text: string) -> u32 {
 // Retorna o id e a largura consumida.
 @(private)
 match_token :: proc(t: ^Tokenizer, s: string) -> (id: u32, width: int) {
-	// Primeiro passo via tabela direta de 1 byte.
-	node := t.root_next[s[0]]
-	if node == 0 {
-		// Fallback: byte único com id = valor do byte.
-		return u32(s[0]), 1
-	}
+	b0 := s[0]
+	slen := len(s)
 
-	// Preserva o melhor match de profundidade 1 ANTES de saltar para o nível 2:
-	// se o prefixo de 2 bytes existir na trie mas não for terminal (NO_TOKEN) e
-	// o 3º byte falhar, não perdemos o token_id válido de 1 byte (evita emissão
-	// errada do valor ASCII bruto colidindo com ranks reais do vocabulário).
-	best_id := t.nodes[node].token_id
-	best_len := 1
-	start := 1
-
-	if len(s) >= 2 {
-		if node2 := t.root2_next[u32(s[0]) << 8 | u32(s[1])]; node2 != 0 {
-			node = node2
-			start = 2
-			if t.nodes[node2].token_id != NO_TOKEN {
-				best_id = t.nodes[node2].token_id
+	// Fast-path de nível 2: checa tabela direta antes mesmo de tocar em `nodes`.
+	if slen >= 2 {
+		r2 := t.root2_next[u32(b0) << 8 | u32(s[1])]
+		if r2 != 0 {
+			// Folha em profundidade 2: retorno imediato em O(1) sem tocar em `nodes`!
+			if (r2 & ROOT2_LEAF_FLAG) != 0 {
+				return r2 & ROOT2_ID_MASK, 2
+			}
+			// Preserva melhor match de profundidade 1 (em L1) caso nível 2 seja NO_TOKEN.
+			best_id := t.root_token[b0]
+			best_len := 1
+			n := t.nodes[r2]
+			if n.token_id != NO_TOKEN {
+				best_id = n.token_id
 				best_len = 2
 			}
+			#no_bounds_check for i := 2; i < slen; i += 1 {
+				count := n.edge_count
+				if count == 0 {
+					break
+				}
+				b := s[i]
+				start := n.edge_start
+				next: u32 = 0
+				found := false
+				if count <= 16 {
+					end := start + count
+					for idx := start; idx < end; idx += 1 {
+						eb := t.edge_bytes[idx]
+						if eb == b {
+							next = t.edge_children[idx]
+							found = true
+							break
+						}
+						if eb > b {
+							break
+						}
+					}
+				} else {
+					lo := start
+					hi := start + count
+					for lo < hi {
+						mid := lo + (hi - lo) >> 1
+						mid_byte := t.edge_bytes[mid]
+						if b == mid_byte {
+							next = t.edge_children[mid]
+							found = true
+							break
+						} else if b < mid_byte {
+							hi = mid
+						} else {
+							lo = mid + 1
+						}
+					}
+				}
+				if !found {
+					break
+				}
+				n = t.nodes[next]
+				if n.token_id != NO_TOKEN {
+					best_id = n.token_id
+					best_len = i + 1
+				}
+			}
+			if best_id != NO_TOKEN {
+				return u32(best_id), best_len
+			}
+			return u32(b0), 1
 		}
 	}
 
-	for i in start ..< len(s) {
-		next, ok := trie_step(t, node, s[i])
-		if !ok {
-			break
-		}
-		node = next
-		if t.nodes[node].token_id != NO_TOKEN {
-			best_id = t.nodes[node].token_id
-			best_len = i + 1
-		}
+	// Sem aresta de nível 2: tenta token de 1 byte direto em L1 (`root_token`).
+	if tid := t.root_token[b0]; tid != NO_TOKEN {
+		return u32(tid), 1
 	}
-	if best_id != NO_TOKEN {
-		return u32(best_id), best_len
+	// Caso especial: trie construída manualmente em teste pode ter root_next sem root_token.
+	if node := t.root_next[b0]; node != 0 {
+		if tid := t.nodes[node].token_id; tid != NO_TOKEN {
+			return u32(tid), 1
+		}
 	}
 	// Fallback: byte único com id = valor do byte.
-	return u32(s[0]), 1
-}
-
-// Desce um nível na trie via busca binária no range de arestas do nó.
-@(private)
-trie_step :: proc(t: ^Tokenizer, node: u32, b: u8) -> (child: u32, ok: bool) {
-	n := t.nodes[node]
-	lo := n.edge_start
-	hi := n.edge_start + n.edge_count
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		mid_byte := t.edges[mid].byte
-		if b == mid_byte {
-			return t.edges[mid].child, true
-		} else if b < mid_byte {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	return 0, false
+	return u32(b0), 1
 }
