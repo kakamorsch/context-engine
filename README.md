@@ -322,3 +322,8 @@ bench/        benchmark do pipeline (Fases 1–4, 7–9)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/         ROADMAP.md, reportes técnicos, benchmarks NIaH e planos por fase
 ```
+
+## Licença
+
+Distribuído sob a licença **Apache 2.0** — veja [LICENSE](LICENSE) para detalhes.
+Copyright 2026 Kaio Vitor Morsch (aka kakamorsch).
