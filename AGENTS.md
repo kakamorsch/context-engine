@@ -80,6 +80,19 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   - Subcomando `discover` (`src/engine/discover.odin` + `main.odin`): audita
     `.zsh_history`/`.bash_history` e transcrições JSONL de sessões para medir
     adoção e oportunidades perdidas de economia. 72 testes passando.
+- **Fase 10 implementada**: Concorrência multi-thread no proxy + `/v1/models` +
+  regras declarativas customizáveis (`rules.odin`) + integrações nativas para
+  Hermes, pi.dev (`pidotdev`) e OpenClaw:
+  - `Message_Cache` e `Telemetry_Store` thread-safe com `sync.Mutex`; proxy
+    concorrente via `thread.run_with_poly_data2` (desabilitável via `-single-thread`)
+    e endpoint `GET /v1/models` (`/models`) anunciando `context_length: 128000`
+    para compatibilidade com o probe de Hermes, pi.dev e OpenClaw.
+  - `Rule_Set` (`src/engine/rules.odin`): regras externas estilo INI/TOML
+    (`-rules <path>` / `CE_RULES_FILE`) com `match_cmd`, `drop_contains`,
+    `drop_prefix`, `keep_contains`, `max_lines` integradas em `serve`, `filter` e `run`.
+  - `init` expandido (`src/engine/hooks.odin`): `-target hermes`, `-target pi`
+    (`pidotdev`: `models.json` + extensão TypeScript `tool:call`) e `-target openclaw`
+    (`openclaw.json` + plugin hook `before_tool_call`). 77 testes passando.
 
 ## Regras de código (DOD)
 

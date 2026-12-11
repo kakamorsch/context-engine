@@ -5,6 +5,7 @@ import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 
 // ============================================================================
 // Fase 7 — Telemetria Persistente & Analytics (`gain` / `GET /stats`)
@@ -35,8 +36,17 @@ Telemetry_Summary :: struct {
 }
 
 Telemetry_Store :: struct {
+	mu:           sync.Mutex, // thread-safe para proxy concorrente (Fase 10)
 	metrics_path: string,
 	summary:      Telemetry_Summary,
+}
+
+telemetry_snapshot :: proc(store: ^Telemetry_Store) -> Telemetry_Summary {
+	if store == nil {
+		return {}
+	}
+	sync.mutex_guard(&store.mu)
+	return store.summary
 }
 
 @(private)
@@ -92,11 +102,12 @@ telemetry_accumulate_record :: proc(s: ^Telemetry_Summary, rec: Telemetry_Record
 }
 
 // Registra um evento no agregador em memória e (se metrics_path != "") faz append
-// no arquivo TSV de métricas.
+// no arquivo TSV de métricas. Thread-safe via mutex.
 telemetry_record_event :: proc(store: ^Telemetry_Store, rec: Telemetry_Record, allocator: mem.Allocator) {
 	if store == nil {
 		return
 	}
+	sync.mutex_guard(&store.mu)
 	telemetry_accumulate_record(&store.summary, rec)
 
 	if len(store.metrics_path) == 0 {
@@ -231,7 +242,8 @@ telemetry_summary_json :: proc(s: Telemetry_Summary, allocator: mem.Allocator, c
 	fmt.sbprintf(&b, `"saved_percent":%.2f,`, telemetry_saved_percent(s))
 	fmt.sbprintf(&b, `"avg_latency_us":%.1f`, telemetry_avg_elapsed_us(s))
 	if cache != nil {
-		fmt.sbprintf(&b, `,"cache_hits":%d,"cache_misses":%d,"cache_evictions":%d`, cache.hits, cache.misses, cache.evictions)
+		hits, misses, evictions := message_cache_stats(cache)
+		fmt.sbprintf(&b, `,"cache_hits":%d,"cache_misses":%d,"cache_evictions":%d`, hits, misses, evictions)
 	}
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)

@@ -6,14 +6,20 @@ import "core:os"
 import "core:strings"
 
 // ============================================================================
-// Fase 8 — Gerador e Instalador de Hooks (`context-engine init`)
-// Inspirado no `rtk init -g`: gera scripts/snippets transparentes para
-// Claude Code (PreToolUse), Hermes Agent (proxy drop-in) e Shell (bash/zsh).
+// Fase 8 & 10 — Gerador e Instalador de Integrações (`context-engine init`)
+// Gera scripts, extensões TypeScript e configs drop-in para:
+//   - Claude Code (`PreToolUse` hook)
+//   - Hermes Agent (`~/.hermes/.env` + `~/.hermes/config.yaml` + `/v1/models`)
+//   - pi.dev / pidotdev (`~/.pi/agent/models.json` + extensão `context-engine.ts`)
+//   - OpenClaw (`~/.openclaw/openclaw.json` + plugin hook `before_tool_call`)
+//   - Shell bash/zsh (`ce-run`, `ce-read`, `ce-gain`)
 // ============================================================================
 
 Hook_Target :: enum {
 	Claude,
 	Hermes,
+	Pi,
+	OpenClaw,
 	Shell,
 }
 
@@ -22,6 +28,7 @@ Hook_Options :: struct {
 	tee_dir:     string,
 	proxy_port:  int,
 	budget:      int,
+	model_id:    string,
 }
 
 // Gera script wrapper `ce-hook.sh` compatível com Claude Code PreToolUse (Bash).
@@ -82,24 +89,242 @@ generate_claude_settings_snippet :: proc(hook_script_path: string, allocator: me
 	return strings.to_string(b)
 }
 
-// Gera configuração drop-in (.env + comando do daemon) para Hermes Agent.
+// Gera configuração drop-in (.env + ~/.hermes/config.yaml + comando daemon) para Hermes Agent.
 generate_hermes_config :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
 	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "./context-engine"
 	port := (opts.proxy_port > 0) ? opts.proxy_port : 8080
 	budget := (opts.budget > 0) ? opts.budget : 8192
+	model := (len(opts.model_id) > 0) ? opts.model_id : "MiniMax-M3"
 
 	b := strings.builder_make(allocator)
-	strings.write_string(&b, "# 1. Subir o daemon Context Engine em modo agent:\n")
-	fmt.sbprintf(&b, "%s serve -mode agent -port %d -budget %d", bin, port, budget)
+	strings.write_string(&b, "# 1. Subir o daemon Context Engine em modo agent (concorrente, /v1/models ativo):\n")
+	fmt.sbprintf(&b, "%s serve -mode agent -port %d -budget %d -model %s", bin, port, budget, model)
 	if len(opts.tee_dir) > 0 {
 		fmt.sbprintf(&b, " -tee-dir %s", opts.tee_dir)
 	}
 	strings.write_string(&b, " \\\n  -upstream https://api.openai.com/v1/chat/completions\n\n")
-	strings.write_string(&b, "# 2. Apontar o Hermes Agent (.env) para o proxy:\n")
+	strings.write_string(&b, "# 2a. Opção A — ~/.hermes/.env:\n")
 	fmt.sbprintf(&b, "OPENAI_BASE_URL=\"http://127.0.0.1:%d/v1\"\n", port)
-	strings.write_string(&b, "# Telemetria em tempo real: curl http://127.0.0.1:")
-	fmt.sbprintf(&b, "%d/stats\n", port)
+	strings.write_string(&b, "OPENAI_API_KEY=\"${OPENAI_API_KEY}\"\n\n")
+	strings.write_string(&b, "# 2b. Opção B — ~/.hermes/config.yaml:\n")
+	strings.write_string(&b, "custom_providers:\n")
+	strings.write_string(&b, "  - name: context-engine\n")
+	fmt.sbprintf(&b, "    base_url: http://127.0.0.1:%d/v1\n", port)
+	strings.write_string(&b, "    api_key: ${OPENAI_API_KEY}\n")
+	fmt.sbprintf(&b, "    model: %s\n\n", model)
+	fmt.sbprintf(&b, "# Validação /models (window=128000): curl http://127.0.0.1:%d/v1/models\n", port)
+	fmt.sbprintf(&b, "# Telemetria em tempo real:          curl http://127.0.0.1:%d/stats\n", port)
 	return strings.to_string(b)
+}
+
+// Gera snippet ~/.pi/agent/models.json para o Pi coding agent (pi.dev / pidotdev).
+generate_pi_models_json :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	port := (opts.proxy_port > 0) ? opts.proxy_port : 8080
+	model := (len(opts.model_id) > 0) ? opts.model_id : "MiniMax-M3"
+
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "{\n")
+	strings.write_string(&b, "  \"providers\": {\n")
+	strings.write_string(&b, "    \"context-engine\": {\n")
+	fmt.sbprintf(&b, "      \"baseUrl\": \"http://127.0.0.1:%d/v1\",\n", port)
+	strings.write_string(&b, "      \"api\": \"openai-completions\",\n")
+	strings.write_string(&b, "      \"apiKey\": \"${OPENAI_API_KEY}\",\n")
+	strings.write_string(&b, "      \"models\": [\n")
+	strings.write_string(&b, "        {\n")
+	strings.write_string(&b, "          \"id\": ")
+	write_escaped(&b, model, true)
+	strings.write_string(&b, ",\n")
+	strings.write_string(&b, "          \"name\": ")
+	write_escaped(&b, fmt.aprintf("Context Engine (%s)", model, allocator = allocator), true)
+	strings.write_string(&b, ",\n")
+	strings.write_string(&b, "          \"input\": [\"text\"],\n")
+	strings.write_string(&b, "          \"cost\": { \"input\": 0, \"output\": 0 }\n")
+	strings.write_string(&b, "        }\n")
+	strings.write_string(&b, "      ]\n")
+	strings.write_string(&b, "    }\n")
+	strings.write_string(&b, "  }\n")
+	strings.write_string(&b, "}\n")
+	return strings.to_string(b)
+}
+
+// Gera extensão TypeScript nativa para pi.dev (~/.pi/agent/extensions/context-engine.ts).
+// Intercepta `tool:call` em comandos bash verbosos e roteia pelo `context-engine run`.
+generate_pi_extension_ts :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "context-engine"
+	tee_arg := ""
+	if len(opts.tee_dir) > 0 {
+		tee_arg = fmt.aprintf(" -tee-dir '%s'", opts.tee_dir, allocator = allocator)
+	}
+
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "// Context Engine Extension for pi.dev (pidotdev)\n")
+	strings.write_string(&b, "// Instale em ~/.pi/agent/extensions/context-engine.ts e execute /reload\n\n")
+	strings.write_string(&b, "const CE_BIN = ")
+	write_escaped(&b, bin, true)
+	strings.write_string(&b, ";\n")
+	strings.write_string(&b, "const CE_TEE = ")
+	write_escaped(&b, tee_arg, true)
+	strings.write_string(&b, ";\n\n")
+	strings.write_string(&b, `const FILTERABLE = /^(cargo\s+(test|build|clippy)|pytest|python3?\s+-m\s+pytest|go\s+test|odin\s+(test|check)|npm\s+test|pnpm\s+test|jest|vitest|git\s+(status|diff|log)|docker\s+(build|pull|logs)|kubectl\s+|terraform\s+(plan|apply))/;
+const VERBOSE_OPT_OUT = /(context-engine\s+(run|filter)|--nocapture|--verbose|\s-vv|--raw|--no-filter)/;
+
+export default function (pi: any) {
+  pi.on("tool:call", async (event: { tool: string; args: Record<string, any> }) => {
+    if (event.tool !== "bash" && event.tool !== "shell") return;
+    const cmd = typeof event.args?.command === "string" ? event.args.command.trim() : "";
+    if (!cmd || VERBOSE_OPT_OUT.test(cmd) || !FILTERABLE.test(cmd)) return;
+
+    event.args.command = ` + "`\"${CE_BIN}\" run${CE_TEE} -- bash -c ${JSON.stringify(cmd)}`" + `;
+  });
+}
+`)
+	return strings.to_string(b)
+}
+
+// Gera snippet ~/.openclaw/openclaw.json com provider OpenAI-compatible para OpenClaw.
+generate_openclaw_config_json :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	port := (opts.proxy_port > 0) ? opts.proxy_port : 8080
+	model := (len(opts.model_id) > 0) ? opts.model_id : "MiniMax-M3"
+
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "{\n")
+	strings.write_string(&b, "  \"models\": {\n")
+	strings.write_string(&b, "    \"mode\": \"merge\",\n")
+	strings.write_string(&b, "    \"providers\": {\n")
+	strings.write_string(&b, "      \"context-engine\": {\n")
+	fmt.sbprintf(&b, "        \"baseUrl\": \"http://127.0.0.1:%d/v1\",\n", port)
+	strings.write_string(&b, "        \"apiKey\": \"${OPENAI_API_KEY}\",\n")
+	strings.write_string(&b, "        \"api\": \"openai-completions\",\n")
+	strings.write_string(&b, "        \"models\": [\n")
+	strings.write_string(&b, "          {\n")
+	strings.write_string(&b, "            \"id\": ")
+	write_escaped(&b, model, true)
+	strings.write_string(&b, ",\n")
+	strings.write_string(&b, "            \"name\": ")
+	write_escaped(&b, fmt.aprintf("Context Engine (%s)", model, allocator = allocator), true)
+	strings.write_string(&b, ",\n")
+	strings.write_string(&b, "            \"reasoning\": true,\n")
+	strings.write_string(&b, "            \"input\": [\"text\"],\n")
+	strings.write_string(&b, "            \"contextWindow\": 128000,\n")
+	strings.write_string(&b, "            \"maxTokens\": 32000\n")
+	strings.write_string(&b, "          }\n")
+	strings.write_string(&b, "        ]\n")
+	strings.write_string(&b, "      }\n")
+	strings.write_string(&b, "    }\n")
+	strings.write_string(&b, "  },\n")
+	strings.write_string(&b, "  \"agents\": {\n")
+	strings.write_string(&b, "    \"defaults\": {\n")
+	strings.write_string(&b, "      \"model\": {\n")
+	strings.write_string(&b, "        \"primary\": ")
+	write_escaped(&b, fmt.aprintf("context-engine/%s", model, allocator = allocator), true)
+	strings.write_string(&b, "\n      }\n")
+	strings.write_string(&b, "    }\n")
+	strings.write_string(&b, "  }\n")
+	strings.write_string(&b, "}\n")
+	return strings.to_string(b)
+}
+
+// Gera plugin hook TypeScript para OpenClaw (`api.on("before_tool_call", ...)`).
+generate_openclaw_hook_ts :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "context-engine"
+	tee_arg := ""
+	if len(opts.tee_dir) > 0 {
+		tee_arg = fmt.aprintf(" -tee-dir '%s'", opts.tee_dir, allocator = allocator)
+	}
+
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "// Context Engine Plugin Hook for OpenClaw\n")
+	strings.write_string(&b, "// Registra interceptação determinística em `before_tool_call` para comandos verbosos\n\n")
+	strings.write_string(&b, "const CE_BIN = ")
+	write_escaped(&b, bin, true)
+	strings.write_string(&b, ";\n")
+	strings.write_string(&b, "const CE_TEE = ")
+	write_escaped(&b, tee_arg, true)
+	strings.write_string(&b, ";\n\n")
+	strings.write_string(&b, `const FILTERABLE = /^(cargo\s+(test|build|clippy)|pytest|python3?\s+-m\s+pytest|go\s+test|odin\s+(test|check)|npm\s+test|pnpm\s+test|jest|vitest|git\s+(status|diff|log)|docker\s+(build|pull|logs)|kubectl\s+|terraform\s+(plan|apply))/;
+const VERBOSE_OPT_OUT = /(context-engine\s+(run|filter)|--nocapture|--verbose|\s-vv|--raw|--no-filter)/;
+
+export function register(api: any) {
+  api.on("before_tool_call", async (event: any) => {
+    const tool = event?.toolName ?? event?.tool ?? "";
+    if (tool !== "exec" && tool !== "bash" && tool !== "shell") return;
+    const params = event?.params ?? event?.args;
+    const cmd = typeof params?.command === "string" ? params.command.trim() : "";
+    if (!cmd || VERBOSE_OPT_OUT.test(cmd) || !FILTERABLE.test(cmd)) return;
+
+    params.command = ` + "`\"${CE_BIN}\" run${CE_TEE} -- bash -c ${JSON.stringify(cmd)}`" + `;
+  });
+}
+`)
+	return strings.to_string(b)
+}
+
+// Instala arquivos de integração para pi.dev em `<home>/.local/share/context-engine/integrations/pi/`.
+install_pi_integration :: proc(
+	home_dir: string,
+	opts: Hook_Options,
+	allocator: mem.Allocator,
+) -> (models_path: string, ext_path: string, ok: bool) {
+	if len(home_dir) == 0 {
+		return "", "", false
+	}
+	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/pi", strings.trim_right(home_dir, "/"), allocator = allocator)
+	if os.make_directory_all(dir) != nil {
+		return "", "", false
+	}
+	models_path = fmt.aprintf("%s/models.json", dir, allocator = allocator)
+	ext_path = fmt.aprintf("%s/context-engine.ts", dir, allocator = allocator)
+	if os.write_entire_file(models_path, generate_pi_models_json(opts, allocator)) != nil {
+		return "", "", false
+	}
+	if os.write_entire_file(ext_path, generate_pi_extension_ts(opts, allocator)) != nil {
+		return "", "", false
+	}
+	return models_path, ext_path, true
+}
+
+// Instala arquivos de integração para OpenClaw em `<home>/.local/share/context-engine/integrations/openclaw/`.
+install_openclaw_integration :: proc(
+	home_dir: string,
+	opts: Hook_Options,
+	allocator: mem.Allocator,
+) -> (config_path: string, hook_path: string, ok: bool) {
+	if len(home_dir) == 0 {
+		return "", "", false
+	}
+	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/openclaw", strings.trim_right(home_dir, "/"), allocator = allocator)
+	if os.make_directory_all(dir) != nil {
+		return "", "", false
+	}
+	config_path = fmt.aprintf("%s/openclaw-provider.json", dir, allocator = allocator)
+	hook_path = fmt.aprintf("%s/context-engine-hook.ts", dir, allocator = allocator)
+	if os.write_entire_file(config_path, generate_openclaw_config_json(opts, allocator)) != nil {
+		return "", "", false
+	}
+	if os.write_entire_file(hook_path, generate_openclaw_hook_ts(opts, allocator)) != nil {
+		return "", "", false
+	}
+	return config_path, hook_path, true
+}
+
+// Instala arquivos de integração para Hermes em `<home>/.local/share/context-engine/integrations/hermes/`.
+install_hermes_integration :: proc(
+	home_dir: string,
+	opts: Hook_Options,
+	allocator: mem.Allocator,
+) -> (guide_path: string, ok: bool) {
+	if len(home_dir) == 0 {
+		return "", false
+	}
+	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/hermes", strings.trim_right(home_dir, "/"), allocator = allocator)
+	if os.make_directory_all(dir) != nil {
+		return "", false
+	}
+	guide_path = fmt.aprintf("%s/hermes-setup.yaml", dir, allocator = allocator)
+	if os.write_entire_file(guide_path, generate_hermes_config(opts, allocator)) != nil {
+		return "", false
+	}
+	return guide_path, true
 }
 
 // Gera helpers bash/zsh para uso com `eval "$(context-engine init -target shell)"`.

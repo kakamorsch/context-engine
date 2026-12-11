@@ -38,11 +38,13 @@ Config :: struct {
 	gain_history:           bool,
 	gain_cost_per_m:        f64,
 	// Flags específicas de `init`
-	init_target:            string, // "claude", "hermes", "shell"
+	init_target:            string, // "claude", "hermes", "pi", "pidotdev", "openclaw", "shell"
 	init_write:             bool,   // false = dry-run/preview; true = grava em ~/.local/share/...
-	// Flags específicas de `serve` cache incremental (Fase 9)
+	// Flags específicas de `serve` cache incremental & concorrência (Fases 9–10)
 	cache_size:             int,
 	no_cache:               bool,
+	single_thread:          bool,
+	rules_file:             string, // arquivo de regras declarativas (Fase 10)
 	// Flags específicas de `discover` (Fase 9)
 	discover_path:          string,
 	// Flags específicas de `run` (Fase 9)
@@ -86,6 +88,7 @@ parse_cli_args :: proc() -> Config {
 		gain_cost_per_m        = 0.30,
 		init_target            = "claude",
 		cache_size             = parse_int_env_or_default("CE_CACHE_SIZE", engine.DEFAULT_CACHE_CAPACITY),
+		rules_file             = parse_env_or_default("CE_RULES_FILE", ""),
 	}
 
 	args := os.args[1:]
@@ -128,6 +131,9 @@ parse_cli_args :: proc() -> Config {
 						i += 2
 					} else if (a == "-vocab" || a == "--vocab") && i + 1 < len(args) {
 						cfg.vocab_path = args[i + 1]
+						i += 2
+					} else if (a == "-rules" || a == "--rules") && i + 1 < len(args) {
+						cfg.rules_file = args[i + 1]
 						i += 2
 					} else {
 						break
@@ -299,6 +305,16 @@ parse_cli_args :: proc() -> Config {
 			i += 2
 			continue
 		}
+		if (arg == "-rules" || arg == "--rules") && i + 1 < len(args) {
+			cfg.rules_file = args[i + 1]
+			i += 2
+			continue
+		}
+		if arg == "-single-thread" || arg == "--single-thread" {
+			cfg.single_thread = true
+			i += 1
+			continue
+		}
 		i += 1
 	}
 
@@ -319,36 +335,38 @@ parse_cli_args :: proc() -> Config {
 }
 
 print_help :: proc() {
-	fmt.println("Context Engine v1.3 — Harness de ultra-performance para contexto de LLMs")
+	fmt.println("Context Engine v1.4 — Harness de ultra-performance para contexto de LLMs")
 	fmt.println("\nUso:")
 	fmt.println("  context-engine [comando] [flags]")
 	fmt.println("\nComandos:")
-	fmt.println("  serve       Inicia o servidor proxy HTTP drop-in (padrão; rotas /v1/chat/completions, /stats, /health)")
+	fmt.println("  serve       Inicia o servidor proxy HTTP drop-in concorrente (/v1/chat/completions, /v1/models, /stats, /health)")
 	fmt.println("  chat        Inicia o modo interativo estilo REPL no terminal")
 	fmt.println("  run         Executa um comando diretamente, filtra stdout+stderr e preserva exit code (estilo rtk <cmd>)")
 	fmt.println("  filter      Filtra e compacta saída de terminal/ferramenta/código via stdin ou -file (estilo RTK)")
 	fmt.println("  gain        Exibe dashboard de economia de tokens (BPE exato) e custo estimado")
 	fmt.println("  discover    Audita histórico de shell / sessões JSONL buscando oportunidades perdidas de economia")
-	fmt.println("  init        Gera/instala hooks transparentes para Claude Code, Hermes Agent ou Shell")
+	fmt.println("  init        Gera/instala integrações para Claude Code, Hermes, pi.dev (pidotdev), OpenClaw ou Shell")
 	fmt.println("  help        Exibe esta mensagem de ajuda")
 	fmt.println("\nFlags gerais / serve:")
 	fmt.println("  -port <num>            Porta do servidor (default: 8080 ou $PORT)")
 	fmt.println("  -upstream <url>        URL de chat completions (default: http://localhost:11434/v1/chat/completions)")
 	fmt.println("  -api-key <key>         Bearer token de autenticação (default: $OPENAI_API_KEY)")
 	fmt.println("  -budget <tokens>       Orçamento máximo de tokens (default: 4096)")
-	fmt.println("  -model <nome>          Modelo upstream padrão (default: llama3)")
+	fmt.println("  -model <nome>          Modelo upstream padrão e anunciado em /v1/models (default: llama3)")
 	fmt.println("  -vocab <path>          Caminho do vocabulário BPE (default: data/vocab.bpe)")
-	fmt.println("  -mode <chat|agent>     Perfil: chat ou agent (Hermes/ReAct) (default: chat)")
+	fmt.println("  -mode <chat|agent>     Perfil: chat ou agent (Hermes/Pi/OpenClaw/ReAct) (default: chat)")
 	fmt.println("  -max-tool-tokens <num> Limite máximo de tokens por output de tool (default: 1024 em agent)")
 	fmt.println("  -tool-decay <f32>      Taxa de decaimento temporal para role=tool (default: 0.35 em agent)")
 	fmt.println("  -tool-filter           Ativa filtro determinístico RTK-style para role=tool (default: on em agent)")
+	fmt.println("  -rules <path>          Arquivo de regras declarativas customizadas (default: $CE_RULES_FILE)")
 	fmt.println("  -cache-size <slots>    Capacidade do cache incremental de BPE/Term_Stats (default: 2048)")
 	fmt.println("  -no-cache              Desabilita cache incremental no servidor proxy")
+	fmt.println("  -single-thread         Desabilita atendimento multi-thread no servidor proxy")
 	fmt.println("  -tee-dir <dir>         Diretório para salvar outputs brutos comprimidos (lazy-load recovery)")
 	fmt.println("  -metrics-file <path>   Arquivo TSV de telemetria (default: ~/.local/share/context-engine/metrics.tsv)")
 	fmt.println("  -no-metrics            Desabilita gravação de métricas em disco")
 	fmt.println("\nFlags de run / filter:")
-	fmt.println("  context-engine run [-stats] [-max-tokens N] [-tee-dir DIR] [--] <comando> [args...]")
+	fmt.println("  context-engine run [-stats] [-rules FILE] [-max-tokens N] [-tee-dir DIR] [--] <comando> [args...]")
 	fmt.println("  -cmd <hint>            Pista do comando para filter (ex: \"cargo test\", \"git status\", \"docker build\")")
 	fmt.println("  -file <path>           Lê entrada de arquivo ao invés de stdin (filter)")
 	fmt.println("  -kind <tipo>           Tipo: auto, generic, test, git, json, code, infra, linter, raw (default: auto)")
@@ -361,8 +379,8 @@ print_help :: proc() {
 	fmt.println("  -path <dir|file>       Caminho para auditar em discover (default: shell history + ~/.claude/projects)")
 	fmt.println("  -cost-per-m <usd>      Preço por milhão de input tokens (default: 0.30)")
 	fmt.println("\nFlags de init:")
-	fmt.println("  -target <tipo>         Alvo: claude, hermes, shell (default: claude)")
-	fmt.println("  -g / -write            Grava scripts de hook em ~/.local/share/context-engine/hooks/ (default: preview)")
+	fmt.println("  -target <tipo>         Alvo: claude, hermes, pi (pidotdev), openclaw, shell (default: claude)")
+	fmt.println("  -g / -write            Grava scripts/configs em ~/.local/share/context-engine/ (default: preview)")
 }
 
 parse_filter_kind :: proc(s: string) -> engine.Filter_Kind {
@@ -422,10 +440,20 @@ run_filter :: proc(cfg: Config) {
 		engine.tokenizer_destroy(&tok)
 	}
 
+	rules_set: engine.Rule_Set
+	rules_ptr: ^engine.Rule_Set = nil
+	if len(cfg.rules_file) > 0 {
+		if rs, rok := engine.rule_set_load(cfg.rules_file, alloc); rok {
+			rules_set = rs
+			rules_ptr = &rules_set
+		}
+	}
+
 	t_start := time.now()
 
 	opts := engine.filter_options_default(cfg.filter_cmd)
 	opts.kind = parse_filter_kind(cfg.filter_kind)
+	opts.rules = rules_ptr
 	fres := engine.filter_tool_output(input, opts, alloc)
 	out := fres.content
 
@@ -743,6 +771,20 @@ run_serve :: proc(cfg: Config) {
 		engine.message_cache_destroy(cache_ptr)
 	}
 
+	rules_set: engine.Rule_Set
+	rules_ptr: ^engine.Rule_Set = nil
+	if len(cfg.rules_file) > 0 {
+		if rs, rok := engine.rule_set_load(cfg.rules_file); rok {
+			rules_set = rs
+			rules_ptr = &rules_set
+		} else {
+			fmt.eprintfln("Aviso: falha ao carregar regras em '%s'", cfg.rules_file)
+		}
+	}
+	defer if rules_ptr != nil {
+		engine.rule_set_destroy(rules_ptr)
+	}
+
 	server_cfg := engine.Server_Config{
 		port                   = cfg.port,
 		upstream_url           = cfg.upstream_url,
@@ -757,15 +799,23 @@ run_serve :: proc(cfg: Config) {
 		tee_dir                = cfg.tee_dir,
 		telemetry              = &telemetry_store,
 		cache                  = cache_ptr,
+		default_model          = cfg.model,
+		concurrent             = !cfg.single_thread,
+		rules                  = rules_ptr,
 	}
 
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
-	fmt.println("\x1b[1;32m  Context Engine v1.3 — Servidor Proxy Drop-in     \x1b[0m")
+	fmt.println("\x1b[1;32m  Context Engine v1.4 — Servidor Proxy Drop-in     \x1b[0m")
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
-	fmt.printfln("Porta:     :%d (rotas: /v1/chat/completions, /stats, /health)", cfg.port)
+	fmt.printfln("Porta:     :%d (rotas: /v1/chat/completions, /v1/models, /stats, /health)", cfg.port)
 	fmt.printfln("Upstream:  %s", cfg.upstream_url)
+	fmt.printfln("Modelo:    %s (anunciado em /v1/models com context_length=128000)", cfg.model)
 	fmt.printfln("Orçamento: %d tokens", cfg.budget)
 	fmt.printfln("Vocab:     %s", cfg.vocab_path)
+	fmt.printfln("Modo HTTP: %s", server_cfg.concurrent ? "multi-thread concorrente" : "single-thread")
+	if rules_ptr != nil {
+		fmt.printfln("Regras:    %d regra(s) carregada(s) de %s", len(rules_ptr.rules), cfg.rules_file)
+	}
 	if cache_ptr != nil {
 		fmt.printfln("Cache:     %d slots (tokenização incremental ativa)", len(cache_ptr.entries))
 	} else {
@@ -810,6 +860,7 @@ run_init :: proc(cfg: Config) {
 		tee_dir     = cfg.tee_dir,
 		proxy_port  = cfg.port,
 		budget      = (cfg.budget > 0) ? cfg.budget : 8192,
+		model_id    = cfg.model,
 	}
 
 	target := strings.to_lower(cfg.init_target, alloc)
@@ -817,7 +868,62 @@ run_init :: proc(cfg: Config) {
 	case "shell":
 		fmt.print(engine.generate_shell_init(opts, alloc))
 	case "hermes":
-		fmt.print(engine.generate_hermes_config(opts, alloc))
+		if cfg.init_write {
+			home, hok := os.lookup_env("HOME", alloc)
+			if !hok || len(home) == 0 {
+				fmt.eprintln("Erro: variável HOME não definida")
+				return
+			}
+			if gpath, ok := engine.install_hermes_integration(home, opts, alloc); ok {
+				fmt.printfln("Integração Hermes salva em: %s", gpath)
+			} else {
+				fmt.eprintln("Erro: falha ao gravar integração Hermes")
+			}
+		} else {
+			fmt.print(engine.generate_hermes_config(opts, alloc))
+		}
+	case "pi", "pidotdev", "pi.dev":
+		if cfg.init_write {
+			home, hok := os.lookup_env("HOME", alloc)
+			if !hok || len(home) == 0 {
+				fmt.eprintln("Erro: variável HOME não definida")
+				return
+			}
+			mpath, epath, ok := engine.install_pi_integration(home, opts, alloc)
+			if !ok {
+				fmt.eprintln("Erro: falha ao gravar integração pi.dev")
+				return
+			}
+			fmt.printfln("Provider snippet salvo em: %s  (mescle em ~/.pi/agent/models.json)", mpath)
+			fmt.printfln("Extensão TypeScript em:    %s  (copie para ~/.pi/agent/extensions/context-engine.ts e rode /reload)", epath)
+		} else {
+			fmt.println("# Preview da integração pi.dev / pidotdev (use `-g` para gravar arquivos)")
+			fmt.println("\n--- ~/.pi/agent/models.json (provider proxy) ---")
+			fmt.print(engine.generate_pi_models_json(opts, alloc))
+			fmt.println("\n--- ~/.pi/agent/extensions/context-engine.ts (hook tool:call) ---")
+			fmt.print(engine.generate_pi_extension_ts(opts, alloc))
+		}
+	case "openclaw":
+		if cfg.init_write {
+			home, hok := os.lookup_env("HOME", alloc)
+			if !hok || len(home) == 0 {
+				fmt.eprintln("Erro: variável HOME não definida")
+				return
+			}
+			cpath, hpath, ok := engine.install_openclaw_integration(home, opts, alloc)
+			if !ok {
+				fmt.eprintln("Erro: falha ao gravar integração OpenClaw")
+				return
+			}
+			fmt.printfln("Provider snippet salvo em: %s  (mescle em ~/.openclaw/openclaw.json)", cpath)
+			fmt.printfln("Plugin hook salvo em:      %s", hpath)
+		} else {
+			fmt.println("# Preview da integração OpenClaw (use `-g` para gravar arquivos)")
+			fmt.println("\n--- ~/.openclaw/openclaw.json (models.providers + agents.defaults) ---")
+			fmt.print(engine.generate_openclaw_config_json(opts, alloc))
+			fmt.println("\n--- context-engine-hook.ts (plugin before_tool_call) ---")
+			fmt.print(engine.generate_openclaw_hook_ts(opts, alloc))
+		}
 	case "claude":
 		if cfg.init_write {
 			home, hok := os.lookup_env("HOME", alloc)
@@ -842,7 +948,7 @@ run_init :: proc(cfg: Config) {
 			fmt.print(engine.generate_claude_settings_snippet("~/.local/share/context-engine/hooks/ce-hook.sh", alloc))
 		}
 	case:
-		fmt.eprintfln("Alvo desconhecido '%s'. Use: claude, hermes ou shell.", cfg.init_target)
+		fmt.eprintfln("Alvo desconhecido '%s'. Use: claude, hermes, pi (pidotdev), openclaw ou shell.", cfg.init_target)
 	}
 }
 
@@ -896,9 +1002,19 @@ run_exec :: proc(cfg: Config) {
 		engine.tokenizer_destroy(&tok)
 	}
 
+	rules_set: engine.Rule_Set
+	rules_ptr: ^engine.Rule_Set = nil
+	if len(cfg.rules_file) > 0 {
+		if rs, rok := engine.rule_set_load(cfg.rules_file, alloc); rok {
+			rules_set = rs
+			rules_ptr = &rules_set
+		}
+	}
+
 	t_start := time.now()
 	opts := engine.filter_options_default(cmd_hint)
 	opts.kind = parse_filter_kind(cfg.filter_kind)
+	opts.rules = rules_ptr
 	fres := engine.filter_tool_output(combined, opts, alloc)
 	out := fres.content
 

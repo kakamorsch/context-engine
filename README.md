@@ -4,7 +4,7 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1, 2, 3, 4, 5, 6, 7, 8 e 9 implementadas
+## Status: Fases 1–10 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -17,6 +17,7 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 | 7 | Filtro determinístico de tools (RTK-inspired), Tee Recovery & Analytics (`gain`) | ✅ |
 | 8 | Redução de perda de contexto (Tokenizer/BM25 lexical + PT↔EN), filtros `code`/`infra`/`linter` & `init` hooks | ✅ |
 | 9 | Cache incremental de tokenização (`Message_Cache`), wrapper `run` & auditoria `discover` | ✅ |
+| 10 | Proxy multi-thread concorrente, `/v1/models`, regras declarativas (`rules.odin`) & integrações Hermes / pi.dev / OpenClaw | ✅ |
 
 ## Componentes
 
@@ -148,6 +149,14 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 - **Descoberta de Economia Perdida (`context-engine discover`)** (`src/engine/discover.odin`, `main.odin`) —
   audita históricos de shell (`.zsh_history`/`.bash_history`) e transcrições JSONL de sessões de agentes (`~/.claude/projects` ou `-path <dir|file>`), calculando taxa de adoção, categorias de maior desperdício e economia recuperável em tokens e USD (equivalente a `rtk discover`).
 
+**Fase 10**
+- **Proxy Multi-Thread Concorrente & `/v1/models`** (`src/engine/server.odin`, `cache.odin`, `telemetry.odin`) —
+  atendimento concorrente por conexão (`core:thread.run_with_poly_data2`) com `sync.Mutex` protegendo `Message_Cache` e `Telemetry_Store`, eliminando bloqueio *head-of-line* durante streams SSE longos quando múltiplos agentes operam em paralelo. Novo endpoint `GET /v1/models` (e alias `/models`) anunciando `context_length: 128000` (compatível com o probe de ≥ 64k do Hermes Agent, pi.dev e OpenClaw).
+- **Regras Declarativas Customizáveis** (`src/engine/rules.odin`) —
+  arquivo externo estilo INI/TOML (`-rules <path>` / `CE_RULES_FILE`, zero dependências) suportando `match_cmd`, `drop_contains`, `drop_prefix`, `keep_contains` e `max_lines` — aplicável em `serve`, `filter` e `run`.
+- **Integrações Nativas: Hermes, pi.dev (`pidotdev`) e OpenClaw** (`src/engine/hooks.odin`, `main.odin`) —
+  `context-engine init -target <hermes|pi|pidotdev|openclaw|claude|shell> [-g]` gera tanto as configurações de provider proxy OpenAI-compatible (`~/.hermes/config.yaml`, `~/.pi/agent/models.json`, `~/.openclaw/openclaw.json`) quanto as extensões/hooks TypeScript nativos (`tool:call` no pi.dev e `before_tool_call` no OpenClaw).
+
 
 ## Decisão TOON vs TRON (medida no payload real)
 
@@ -234,10 +243,15 @@ cargo test 2>&1 | ./context-engine filter -cmd "cargo test" -stats
 ./context-engine discover
 ./context-engine discover -path ~/.claude/projects
 
-# Gerar/instalar hooks para Claude Code, Hermes ou Shell
-./context-engine init -target claude        # preview seguro
-./context-engine init -target claude -g     # grava em ~/.local/share/context-engine/hooks/
+# Gerar/instalar integrações para Claude Code, Hermes, pi.dev (pidotdev), OpenClaw ou Shell
+./context-engine init -target hermes -model MiniMax-M3
+./context-engine init -target pi -model MiniMax-M3        # ~/.pi/agent/models.json + extensão tool:call
+./context-engine init -target openclaw -model MiniMax-M3  # ~/.openclaw/openclaw.json + hook before_tool_call
+./context-engine init -target claude -g                   # grava hook PreToolUse em ~/.local/share/context-engine/hooks/
 eval "$(./context-engine init -target shell)"
+
+# Regras declarativas customizadas (arquivo INI/TOML leve)
+./context-engine serve -mode agent -rules my-rules.conf -model MiniMax-M3
 
 # Dashboard de economia acumulada (quebra: Filtro vs BM25 vs TOON)
 ./context-engine gain -daily -history -cost-per-m 0.30
@@ -246,7 +260,7 @@ eval "$(./context-engine init -target shell)"
 ### Testes e Benchmarks
 
 ```sh
-odin test src/engine        # 72 testes (core:testing)
+odin test src/engine        # 77 testes (core:testing)
 odin run bench -o:speed     # benchmark de latência + serialização + streaming + filtros + cache incremental
 ```
 
@@ -306,7 +320,7 @@ Baseline das Fases 7, 8 e 9 (mesma máquina, `-o:speed`):
 ```
 src/engine/   package engine (memory, context, tokenizer, relevance, window,
               serialize, sse, http, http_curl, stream, server, filter, tee,
-              telemetry, hooks, cache, discover + testes)
+              telemetry, hooks, cache, discover, rules + testes)
 bench/        benchmark do pipeline (Fases 1–4, 7–9)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/superpowers/plans/   planos de implementação por fase

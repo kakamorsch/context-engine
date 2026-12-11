@@ -31,6 +31,7 @@ Filter_Options :: struct {
 	preserve_ansi: bool,
 	dedup_lines:   bool,
 	minify_json:   bool,
+	rules:         ^Rule_Set, // opcional: regras declarativas externas (Fase 10)
 }
 
 Filter_Result :: struct {
@@ -1162,6 +1163,16 @@ filter_tool_output :: proc(
 		res.filtered_bytes = len(cur)
 		res.was_modified = modified
 		return res
+	}
+
+	// Estágio 1.5: Regras declarativas customizáveis (se configuradas)
+	if opts.rules != nil {
+		rout, rdrop, rmod := apply_custom_rules(cur, opts.command_hint, opts.rules, allocator)
+		if rmod {
+			cur = rout
+			res.lines_dropped += rdrop
+			modified = true
+		}
 	}
 
 	// Determina o tipo de filtro

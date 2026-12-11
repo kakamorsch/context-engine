@@ -6,6 +6,7 @@ import "core:mem"
 import "core:net"
 import "core:strconv"
 import "core:strings"
+import "core:thread"
 import "core:time"
 
 // ============================================================================
@@ -68,6 +69,9 @@ Server_Config :: struct {
 	tee_dir:                string,           // se != "", salva outputs brutos comprimidos em disco
 	telemetry:              ^Telemetry_Store, // opcional: métricas acumuladas + persistência TSV
 	cache:                  ^Message_Cache,   // opcional: cache incremental de BPE + Term_Stats (Fase 9)
+	default_model:          string,           // anunciado em GET /v1/models (Hermes/Pi/OpenClaw)
+	concurrent:             bool,             // atende conexões em threads paralelas (Fase 10)
+	rules:                  ^Rule_Set,        // opcional: regras customizáveis externas (Fase 10)
 }
 
 // Faz parse da linha de requisição e headers HTTP/1.1 a partir de `header` (até \r\n\r\n).
@@ -394,23 +398,32 @@ server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
 
 	// GET /health ou GET /
 	if req.head.method == .GET && (req.head.path == "/health" || req.head.path == "/") {
-		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.3"}`)
+		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.4"}`)
+		return
+	}
+
+	// GET /v1/models ou GET /models — compatibilidade com probing de Hermes Agent (window >= 64k),
+	// pi.dev (pidotdev) e OpenClaw.
+	if req.head.method == .GET && (req.head.path == "/v1/models" || req.head.path == "/models") {
+		model_id := (len(cfg.default_model) > 0) ? cfg.default_model : "context-engine-proxy"
+		mb := strings.builder_make(alloc)
+		strings.write_string(&mb, `{"object":"list","data":[{"id":`)
+		write_escaped(&mb, model_id, true)
+		strings.write_string(&mb, `,"object":"model","owned_by":"context-engine","context_length":128000,"context_window":128000,"max_context_length":128000}]}`)
+		http_write_response(socket, 200, "OK", "application/json", strings.to_string(mb))
 		return
 	}
 
 	// GET /stats — telemetria acumulada do daemon (incluindo cache incremental)
 	if req.head.method == .GET && req.head.path == "/stats" {
-		summary: Telemetry_Summary
-		if cfg.telemetry != nil {
-			summary = cfg.telemetry.summary
-		}
+		summary := telemetry_snapshot(cfg.telemetry)
 		stats_json := telemetry_summary_json(summary, alloc, cfg.cache)
 		http_write_response(socket, 200, "OK", "application/json", stats_json)
 		return
 	}
 
-	// Validar rota
-	if req.head.path != "/v1/chat/completions" {
+	// Validar rota (/v1/chat/completions e alias /chat/completions)
+	if req.head.path != "/v1/chat/completions" && req.head.path != "/chat/completions" {
 		http_write_response(socket, 404, "Not Found", "application/json", `{"error":"not_found"}`)
 		return
 	}
@@ -543,7 +556,9 @@ server_handle_chat_completions :: proc(
 				if h, ok := call_hints[m.tool_call_id]; ok && len(h) > 0 {
 					cmd_hint = h
 				}
-				fres := filter_tool_output(content, filter_options_default(cmd_hint), alloc)
+				fopts := filter_options_default(cmd_hint)
+				fopts.rules = cfg.rules
+				fres := filter_tool_output(content, fopts, alloc)
 				if fres.was_modified {
 					content = fres.content
 					was_filtered = true
@@ -779,7 +794,11 @@ server_listen_and_serve :: proc(cfg: ^Server_Config, running: ^bool = nil) -> ne
 			}
 			continue
 		}
-		server_handle_connection(client, cfg)
+		if cfg.concurrent {
+			thread.run_with_poly_data2(client, cfg, server_handle_connection)
+		} else {
+			server_handle_connection(client, cfg)
+		}
 	}
 	return nil
 }

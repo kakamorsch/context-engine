@@ -2,6 +2,7 @@ package engine
 
 import "core:mem"
 import "core:strings"
+import "core:sync"
 
 // ============================================================================
 // Fase 9 — Cache Incremental de Tokenização & Term_Stats (`Message_Cache`)
@@ -33,6 +34,7 @@ Cache_Entry :: struct {
 }
 
 Message_Cache :: struct {
+	mu:        sync.Mutex, // protege acessos concorrentes no proxy multi-thread (Fase 10)
 	entries:   []Cache_Entry,
 	mask:      u64,
 	allocator: mem.Allocator,
@@ -113,6 +115,15 @@ message_cache_destroy :: proc(c: ^Message_Cache) {
 	c^ = {}
 }
 
+// Snapshot thread-safe dos contadores do cache (para GET /stats).
+message_cache_stats :: proc(c: ^Message_Cache) -> (hits, misses, evictions: u64) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	sync.mutex_guard(&c.mu)
+	return c.hits, c.misses, c.evictions
+}
+
 // Consulta o cache. Em hit, copia os arrays compactos de Term_Stats para a
 // Request_Arena (custo ~0.1µs, imune a colisões de slot intra-requisição).
 message_cache_lookup :: proc(
@@ -125,6 +136,8 @@ message_cache_lookup :: proc(
 	}
 	h1, h2 := fingerprint_128(effective_content)
 	blen := u32(len(effective_content))
+
+	sync.mutex_guard(&c.mu)
 	slot := &c.entries[h1 & c.mask]
 
 	if slot.occupied && slot.h1 == h1 && slot.h2 == h2 && slot.byte_len == blen {
@@ -166,6 +179,8 @@ message_cache_store :: proc(
 	}
 	h1, h2 := fingerprint_128(effective_content)
 	blen := u32(len(effective_content))
+
+	sync.mutex_guard(&c.mu)
 	slot := &c.entries[h1 & c.mask]
 
 	if slot.occupied {
