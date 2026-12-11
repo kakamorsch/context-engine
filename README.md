@@ -4,7 +4,7 @@ Harness de ultra-performance para gerenciamento de contexto de LLMs, escrito em 
 com Data-Oriented Design. Intercepta, avalia, compacta e estrutura o fluxo de dados
 enviado a LLMs, reduzindo latência e custo de tokens.
 
-## Status: Fases 1, 2, 3, 4, 5, 6, 7 e 8 implementadas
+## Status: Fases 1, 2, 3, 4, 5, 6, 7, 8 e 9 implementadas
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -16,6 +16,7 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 | 6 | Otimização de contexto agêntico & integração Hermes Agent (ReAct) | ✅ |
 | 7 | Filtro determinístico de tools (RTK-inspired), Tee Recovery & Analytics (`gain`) | ✅ |
 | 8 | Redução de perda de contexto (Tokenizer/BM25 lexical + PT↔EN), filtros `code`/`infra`/`linter` & `init` hooks | ✅ |
+| 9 | Cache incremental de tokenização (`Message_Cache`), wrapper `run` & auditoria `discover` | ✅ |
 
 ## Componentes
 
@@ -139,6 +140,14 @@ enviado a LLMs, reduzindo latência e custo de tokens.
 - **Auto-configuração de Hooks (`context-engine init`)** (`src/engine/hooks.odin`, `main.odin`) —
   gera e instala scripts `PreToolUse` para Claude Code (`-target claude -g`), guia/env para Hermes Agent (`-target hermes`) e funções bash/zsh (`-target shell`: `ce-run`, `ce-read`, `ce-gain`).
 
+**Fase 9**
+- **Cache Incremental de Tokenização (`Message_Cache`)** (`src/engine/cache.odin`, `server.odin`) —
+  tabela plana power-of-two de capacidade limitada (padrão 2048 slots, configurável via `-cache-size` / `CE_CACHE_SIZE`), indexada por fingerprint de 128 bits + comprimento. Memoriza `token_count` e `Term_Stats` (BPE + índice lexical + `entity_salience`) entre turnos HTTP consecutivos — derruba o cenário pesado (100 msgs / 200KB) de **~4,35 ms** para **p50 ~0,48 ms / p99 ~0,54 ms (< 1 ms ✅)**, reportando `X-Context-Cache-Hits` nos headers e `cache_hits`/`cache_misses`/`cache_evictions` em `GET /stats`.
+- **Execução Direta Wrapper (`context-engine run`)** (`main.odin`) —
+  executa comandos diretamente (`./context-engine run cargo test`, `./context-engine run git status`), captura stdout+stderr via `core:os.process_exec`, aplica o compressor determinístico (+ tee opcional em erro) e **preserva exatamente o exit code** do processo filho (equivalente a `rtk <cmd>`).
+- **Descoberta de Economia Perdida (`context-engine discover`)** (`src/engine/discover.odin`, `main.odin`) —
+  audita históricos de shell (`.zsh_history`/`.bash_history`) e transcrições JSONL de sessões de agentes (`~/.claude/projects` ou `-path <dir|file>`), calculando taxa de adoção, categorias de maior desperdício e economia recuperável em tokens e USD (equivalente a `rtk discover`).
+
 
 ## Decisão TOON vs TRON (medida no payload real)
 
@@ -208,17 +217,22 @@ No modo `agent`:
 ./context-engine chat -upstream http://localhost:11434/v1/chat/completions -model llama3 -budget 4096
 ```
 
-### Modo Filtro CLI (RTK-style), Hooks (`init`) & Analytics (`gain`)
+### Modo CLI Wrapper (`run`), Filtro (`filter`), Hooks (`init`), Discovery (`discover`) & Analytics (`gain`)
 
 ```sh
+# Executar um comando diretamente filtrando a saída e preservando o exit code (estilo rtk <cmd>)
+./context-engine run -stats -- git status
+./context-engine run -stats -tee-dir /tmp/ce-tee -- cargo test
+
 # Filtrar saída de terminal via pipe (ou -file)
 cargo test 2>&1 | ./context-engine filter -cmd "cargo test" -stats
 
 # Ler apenas assinaturas e structs de código-fonte (estilo rtk read -l aggressive)
 ./context-engine filter -kind code -file src/engine/server.odin -cmd src/engine/server.odin -stats
 
-# Com truncamento BPE exato + tee recovery para outputs gigantes
-./context-engine filter -file build.log -max-tokens 512 -tee-dir /tmp/ce-tee -stats
+# Auditar histórico de shell / sessões JSONL buscando oportunidades perdidas (estilo rtk discover)
+./context-engine discover
+./context-engine discover -path ~/.claude/projects
 
 # Gerar/instalar hooks para Claude Code, Hermes ou Shell
 ./context-engine init -target claude        # preview seguro
@@ -232,8 +246,8 @@ eval "$(./context-engine init -target shell)"
 ### Testes e Benchmarks
 
 ```sh
-odin test src/engine        # 68 testes (core:testing)
-odin run bench -o:speed     # benchmark de latência + serialização + streaming + filtros (Fases 7–8)
+odin test src/engine        # 72 testes (core:testing)
+odin run bench -o:speed     # benchmark de latência + serialização + streaming + filtros + cache incremental
 ```
 
 Teste de integração HTTPS real (opcional, pulado por padrão):
@@ -278,21 +292,22 @@ típica < 10µs; nesta máquina o `encode` de 2KB custa ~17µs e o
 por ciclo. Reduzi-la exigiria trabalho no tokenizador (Fase 1), fora do
 escopo desta fase.
 
-Baseline das Fases 7 e 8 (mesma máquina, `-o:speed`):
+Baseline das Fases 7, 8 e 9 (mesma máquina, `-o:speed`):
 
 | Métrica | Medido |
 |---|---|
-| Ciclo típico c/ índice duplo BPE + lexical normalizado (16 msgs, 32KB) | **p50 ~0,74 ms / p99 ~0,88 ms** (meta < 1 ms ✅) |
-| Filtro determinístico (log de teste 18KB c/ ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~83 µs** / **p99 ~110 µs** |
-| Filtro de código (`src/engine/server.odin`, 22KB) | **6.575 → 1.230 tokens (−81,3%)**, **23.485 → 4.871 B**, **p50 ~98 µs** |
+| Ciclo típico c/ índice duplo BPE + lexical normalizado (16 msgs, 32KB) | **p50 ~0,73 ms / p99 ~0,80 ms** (meta < 1 ms ✅) |
+| **Pesado incremental c/ `Message_Cache`** (100 msgs, 200KB, 99% cache hit + rank + window) | **p50 ~0,48 ms / p99 ~0,54 ms** (**9× mais rápido**, meta < 1 ms ✅) |
+| Filtro determinístico (log de teste 18KB c/ ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~76 µs** / **p99 ~87 µs** |
+| Filtro de código (`src/engine/server.odin`, 23KB) | **6.681 → 1.259 tokens (−81,2%)**, **23.878 → 4.994 B**, **p50 ~99 µs** |
 
 ## Layout
 
 ```
 src/engine/   package engine (memory, context, tokenizer, relevance, window,
               serialize, sse, http, http_curl, stream, server, filter, tee,
-              telemetry, hooks + testes)
-bench/        benchmark do pipeline (Fases 1–4, 7–8)
+              telemetry, hooks, cache, discover + testes)
+bench/        benchmark do pipeline (Fases 1–4, 7–9)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/superpowers/plans/   planos de implementação por fase
 ```

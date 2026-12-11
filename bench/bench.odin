@@ -79,6 +79,7 @@ main :: proc() {
 	bench_ttft()
 	bench_tool_filter(&tok)
 	bench_code_and_niah(&tok)
+	bench_incremental_cache(&tok, text)
 
 	fmt.printfln("(sink anti-otimização: %d)", bench_sink)
 }
@@ -180,6 +181,73 @@ bench_code_and_niah :: proc(tok: ^engine.Tokenizer) {
 		fmt.printfln("Fase 8 — filtro de código (server.odin %dKB): %d -> %d tok (-%.1f%%) | %d -> %d B | p50 %.1f µs",
 			len(code_str) / 1024, orig_tok, final_tok, pct, len(code_str), final_bytes, p50_us)
 	}
+}
+
+// ===================== Fase 9: cache incremental de tokenização =====================
+
+bench_incremental_cache :: proc(tok: ^engine.Tokenizer, base_text: string) {
+	// Simula o cenário "pesado" (100 msgs, ~200KB) em um loop ReAct:
+	// 99 mensagens históricas já presentes no Message_Cache + 1 mensagem nova por turno.
+	NUM_MSGS :: 100
+	ITERS :: 500
+
+	msgs := make([]string, NUM_MSGS)
+	defer {
+		for m in msgs {
+			delete(m)
+		}
+		delete(msgs)
+	}
+	for i in 0 ..< NUM_MSGS {
+		msgs[i] = fmt.aprintf("[msg #%03d] %s", i, base_text[:len(base_text) - 11])
+	}
+
+	cache := engine.message_cache_init(2048)
+	defer engine.message_cache_destroy(&cache)
+
+	// Warmup: popula as 99 mensagens históricas no cache
+	{
+		arena: engine.Request_Arena
+		_ = engine.request_arena_init(&arena)
+		alloc := engine.request_arena_allocator(&arena)
+		ctx := engine.chat_context_init(alloc, NUM_MSGS)
+		for i in 0 ..< NUM_MSGS - 1 {
+			_ = engine.push_message_cached(&ctx, tok, &cache, "user", msgs[i])
+		}
+		engine.request_arena_destroy(&arena)
+	}
+
+	durations := make([]time.Duration, ITERS)
+	defer delete(durations)
+
+	for iter in 0 ..< ITERS {
+		arena: engine.Request_Arena
+		if engine.request_arena_init(&arena) != nil {
+			continue
+		}
+		alloc := engine.request_arena_allocator(&arena)
+		// Mensagem nova única a cada iteração (garante 99 hits + 1 miss real)
+		fresh := fmt.aprintf("[turn #%d] %s", iter, base_text[:len(base_text) - 16], allocator = alloc)
+
+		t0 := time.tick_now()
+		ctx := engine.chat_context_init(alloc, NUM_MSGS)
+		for i in 0 ..< NUM_MSGS - 1 {
+			_ = engine.push_message_cached(&ctx, tok, &cache, "user", msgs[i])
+		}
+		_ = engine.push_message_cached(&ctx, tok, &cache, "user", fresh)
+		engine.rank_messages(&ctx, len(ctx.messages) - 1, alloc)
+		bench_sink += u32(engine.window_enforce(&ctx, 1_000_000, alloc))
+		bench_sink += engine.total_tokens(&ctx)
+		durations[iter] = time.tick_since(t0)
+
+		engine.request_arena_destroy(&arena)
+	}
+
+	slice.sort(durations)
+	p50_ms := time.duration_milliseconds(durations[ITERS / 2])
+	p99_ms := time.duration_milliseconds(durations[ITERS * 99 / 100])
+	fmt.printfln("Fase 9 — pesado incremental (100 msgs, 200KB, 99%% cache hit): p50 %.4f ms | p99 %.4f ms | META < 1ms: %s",
+		p50_ms, p99_ms, p99_ms < 1.0 ? "OK" : "FALHOU")
 }
 
 // ===================== Fase 4: streaming & IO =====================

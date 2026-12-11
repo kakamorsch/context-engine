@@ -40,6 +40,13 @@ Config :: struct {
 	// Flags específicas de `init`
 	init_target:            string, // "claude", "hermes", "shell"
 	init_write:             bool,   // false = dry-run/preview; true = grava em ~/.local/share/...
+	// Flags específicas de `serve` cache incremental (Fase 9)
+	cache_size:             int,
+	no_cache:               bool,
+	// Flags específicas de `discover` (Fase 9)
+	discover_path:          string,
+	// Flags específicas de `run` (Fase 9)
+	run_argv:               []string,
 }
 
 parse_env_or_default :: proc(env_name, def: string) -> string {
@@ -78,15 +85,59 @@ parse_cli_args :: proc() -> Config {
 		filter_kind            = "auto",
 		gain_cost_per_m        = 0.30,
 		init_target            = "claude",
+		cache_size             = parse_int_env_or_default("CE_CACHE_SIZE", engine.DEFAULT_CACHE_CAPACITY),
 	}
 
 	args := os.args[1:]
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		if arg == "serve" || arg == "chat" || arg == "filter" || arg == "gain" || arg == "init" || arg == "help" {
+		if arg == "serve" || arg == "chat" || arg == "filter" || arg == "run" || arg == "gain" || arg == "discover" || arg == "init" || arg == "help" {
 			cfg.cmd = arg
 			i += 1
+			// Para `run`, consome apenas flags conhecidas do engine antes do comando alvo
+			if arg == "run" {
+				for i < len(args) {
+					a := args[i]
+					if a == "--" {
+						i += 1
+						break
+					}
+					if a == "-stats" || a == "--stats" {
+						cfg.filter_stats = true
+						i += 1
+					} else if a == "-exact-bpe" || a == "--exact-bpe" {
+						cfg.filter_exact_bpe = true
+						i += 1
+					} else if a == "-no-metrics" || a == "--no-metrics" {
+						cfg.no_metrics = true
+						i += 1
+					} else if (a == "-kind" || a == "--kind") && i + 1 < len(args) {
+						cfg.filter_kind = args[i + 1]
+						i += 2
+					} else if (a == "-max-tokens" || a == "--max-tokens") && i + 1 < len(args) {
+						if mt, ok := strconv.parse_int(args[i + 1]); ok {
+							cfg.filter_max_tokens = mt
+						}
+						i += 2
+					} else if (a == "-tee-dir" || a == "--tee-dir") && i + 1 < len(args) {
+						cfg.tee_dir = args[i + 1]
+						i += 2
+					} else if (a == "-metrics-file" || a == "--metrics-file") && i + 1 < len(args) {
+						cfg.metrics_file = args[i + 1]
+						i += 2
+					} else if (a == "-vocab" || a == "--vocab") && i + 1 < len(args) {
+						cfg.vocab_path = args[i + 1]
+						i += 2
+					} else {
+						break
+					}
+				}
+				if i < len(args) {
+					cfg.run_argv = args[i:]
+				}
+				break
+			}
 			continue
 		}
 		if arg == "-h" || arg == "--help" {
@@ -231,6 +282,23 @@ parse_cli_args :: proc() -> Config {
 			i += 1
 			continue
 		}
+		if (arg == "-cache-size" || arg == "--cache-size") && i + 1 < len(args) {
+			if cs, ok := strconv.parse_int(args[i + 1]); ok {
+				cfg.cache_size = cs
+			}
+			i += 2
+			continue
+		}
+		if arg == "-no-cache" || arg == "--no-cache" {
+			cfg.no_cache = true
+			i += 1
+			continue
+		}
+		if (arg == "-path" || arg == "--path") && i + 1 < len(args) {
+			cfg.discover_path = args[i + 1]
+			i += 2
+			continue
+		}
 		i += 1
 	}
 
@@ -251,14 +319,16 @@ parse_cli_args :: proc() -> Config {
 }
 
 print_help :: proc() {
-	fmt.println("Context Engine v1.2 — Harness de ultra-performance para contexto de LLMs")
+	fmt.println("Context Engine v1.3 — Harness de ultra-performance para contexto de LLMs")
 	fmt.println("\nUso:")
 	fmt.println("  context-engine [comando] [flags]")
 	fmt.println("\nComandos:")
 	fmt.println("  serve       Inicia o servidor proxy HTTP drop-in (padrão; rotas /v1/chat/completions, /stats, /health)")
 	fmt.println("  chat        Inicia o modo interativo estilo REPL no terminal")
+	fmt.println("  run         Executa um comando diretamente, filtra stdout+stderr e preserva exit code (estilo rtk <cmd>)")
 	fmt.println("  filter      Filtra e compacta saída de terminal/ferramenta/código via stdin ou -file (estilo RTK)")
 	fmt.println("  gain        Exibe dashboard de economia de tokens (BPE exato) e custo estimado")
+	fmt.println("  discover    Audita histórico de shell / sessões JSONL buscando oportunidades perdidas de economia")
 	fmt.println("  init        Gera/instala hooks transparentes para Claude Code, Hermes Agent ou Shell")
 	fmt.println("  help        Exibe esta mensagem de ajuda")
 	fmt.println("\nFlags gerais / serve:")
@@ -272,19 +342,23 @@ print_help :: proc() {
 	fmt.println("  -max-tool-tokens <num> Limite máximo de tokens por output de tool (default: 1024 em agent)")
 	fmt.println("  -tool-decay <f32>      Taxa de decaimento temporal para role=tool (default: 0.35 em agent)")
 	fmt.println("  -tool-filter           Ativa filtro determinístico RTK-style para role=tool (default: on em agent)")
+	fmt.println("  -cache-size <slots>    Capacidade do cache incremental de BPE/Term_Stats (default: 2048)")
+	fmt.println("  -no-cache              Desabilita cache incremental no servidor proxy")
 	fmt.println("  -tee-dir <dir>         Diretório para salvar outputs brutos comprimidos (lazy-load recovery)")
 	fmt.println("  -metrics-file <path>   Arquivo TSV de telemetria (default: ~/.local/share/context-engine/metrics.tsv)")
 	fmt.println("  -no-metrics            Desabilita gravação de métricas em disco")
-	fmt.println("\nFlags de filter:")
-	fmt.println("  -cmd <hint>            Pista do comando (ex: \"cargo test\", \"git status\", \"docker build\")")
-	fmt.println("  -file <path>           Lê entrada de arquivo ao invés de stdin")
+	fmt.println("\nFlags de run / filter:")
+	fmt.println("  context-engine run [-stats] [-max-tokens N] [-tee-dir DIR] [--] <comando> [args...]")
+	fmt.println("  -cmd <hint>            Pista do comando para filter (ex: \"cargo test\", \"git status\", \"docker build\")")
+	fmt.println("  -file <path>           Lê entrada de arquivo ao invés de stdin (filter)")
 	fmt.println("  -kind <tipo>           Tipo: auto, generic, test, git, json, code, infra, linter, raw (default: auto)")
 	fmt.println("  -max-tokens <num>      Trunca saída preservando head/erros/tail se exceder limite BPE")
 	fmt.println("  -exact-bpe             Carrega vocab.bpe para contagem exata (default: fast est <2ms; auto-on com -max-tokens)")
 	fmt.println("  -stats                 Imprime resumo de economia e latência em stderr")
-	fmt.println("\nFlags de gain:")
-	fmt.println("  -daily                 Exibe quebra diária de economia")
-	fmt.println("  -history               Exibe os últimos 15 eventos registrados")
+	fmt.println("\nFlags de gain / discover:")
+	fmt.println("  -daily                 Exibe quebra diária de economia (gain)")
+	fmt.println("  -history               Exibe os últimos 15 eventos registrados (gain)")
+	fmt.println("  -path <dir|file>       Caminho para auditar em discover (default: shell history + ~/.claude/projects)")
 	fmt.println("  -cost-per-m <usd>      Preço por milhão de input tokens (default: 0.30)")
 	fmt.println("\nFlags de init:")
 	fmt.println("  -target <tipo>         Alvo: claude, hermes, shell (default: claude)")
@@ -659,6 +733,16 @@ run_serve :: proc(cfg: Config) {
 		metrics_path = cfg.no_metrics ? "" : cfg.metrics_file,
 	}
 
+	msg_cache: engine.Message_Cache
+	cache_ptr: ^engine.Message_Cache = nil
+	if !cfg.no_cache && cfg.cache_size > 0 {
+		msg_cache = engine.message_cache_init(cfg.cache_size)
+		cache_ptr = &msg_cache
+	}
+	defer if cache_ptr != nil {
+		engine.message_cache_destroy(cache_ptr)
+	}
+
 	server_cfg := engine.Server_Config{
 		port                   = cfg.port,
 		upstream_url           = cfg.upstream_url,
@@ -672,15 +756,21 @@ run_serve :: proc(cfg: Config) {
 		enable_tool_filter     = cfg.enable_tool_filter && !cfg.disable_tool_filter,
 		tee_dir                = cfg.tee_dir,
 		telemetry              = &telemetry_store,
+		cache                  = cache_ptr,
 	}
 
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
-	fmt.println("\x1b[1;32m  Context Engine v1.1 — Servidor Proxy Drop-in     \x1b[0m")
+	fmt.println("\x1b[1;32m  Context Engine v1.3 — Servidor Proxy Drop-in     \x1b[0m")
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
 	fmt.printfln("Porta:     :%d (rotas: /v1/chat/completions, /stats, /health)", cfg.port)
 	fmt.printfln("Upstream:  %s", cfg.upstream_url)
 	fmt.printfln("Orçamento: %d tokens", cfg.budget)
 	fmt.printfln("Vocab:     %s", cfg.vocab_path)
+	if cache_ptr != nil {
+		fmt.printfln("Cache:     %d slots (tokenização incremental ativa)", len(cache_ptr.entries))
+	} else {
+		fmt.println("Cache:     desabilitado")
+	}
 	if cfg.server_mode == "agent" {
 		fmt.printfln(
 			"Perfil:    AGENT (poda atômica, tool-filter=%v, decay %.2f, max tool %d tok)",
@@ -756,6 +846,197 @@ run_init :: proc(cfg: Config) {
 	}
 }
 
+run_exec :: proc(cfg: Config) {
+	if len(cfg.run_argv) == 0 {
+		fmt.eprintln("Uso: context-engine run [-stats] [-max-tokens N] [-tee-dir DIR] [--] <comando> [args...]")
+		os.exit(2)
+	}
+
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		fmt.eprintln("Erro: falha ao inicializar arena")
+		os.exit(1)
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	state, stdout_bytes, stderr_bytes, exec_err := os.process_exec(
+		os.Process_Desc{command = cfg.run_argv},
+		alloc,
+	)
+	if exec_err != nil {
+		fmt.eprintfln("Erro ao executar '%s': %v", cfg.run_argv[0], exec_err)
+		os.exit(127)
+	}
+
+	// Combina stdout + stderr na arena
+	combined := ""
+	if len(stdout_bytes) > 0 && len(stderr_bytes) > 0 {
+		cb := strings.builder_make(alloc)
+		strings.write_bytes(&cb, stdout_bytes)
+		if stdout_bytes[len(stdout_bytes) - 1] != '\n' {
+			strings.write_byte(&cb, '\n')
+		}
+		strings.write_bytes(&cb, stderr_bytes)
+		combined = strings.to_string(cb)
+	} else if len(stdout_bytes) > 0 {
+		combined = string(stdout_bytes)
+	} else {
+		combined = string(stderr_bytes)
+	}
+
+	cmd_hint := strings.join(cfg.run_argv, " ", alloc)
+
+	tok: engine.Tokenizer
+	tok_ok := false
+	if cfg.filter_max_tokens > 0 || cfg.filter_exact_bpe {
+		tok, tok_ok = engine.tokenizer_load(cfg.vocab_path)
+	}
+	defer if tok_ok {
+		engine.tokenizer_destroy(&tok)
+	}
+
+	t_start := time.now()
+	opts := engine.filter_options_default(cmd_hint)
+	opts.kind = parse_filter_kind(cfg.filter_kind)
+	fres := engine.filter_tool_output(combined, opts, alloc)
+	out := fres.content
+
+	orig_tokens: u32
+	final_tokens: u32
+	if tok_ok {
+		orig_tokens = engine.count_tokens(&tok, combined)
+		if cfg.filter_max_tokens > 0 {
+			out = engine.truncate_tool_output(out, cfg.filter_max_tokens, &tok, alloc)
+		}
+		final_tokens = engine.count_tokens(&tok, out)
+	} else {
+		orig_tokens = u32((len(combined) + 3) / 4)
+		final_tokens = u32((len(out) + 3) / 4)
+	}
+
+	// Em caso de falha (exit_code != 0) ou redução relevante com tee_dir ativo, salva raw
+	if len(cfg.tee_dir) > 0 && (state.exit_code != 0 || len(out) < len(combined)) && len(combined) > 0 {
+		if tee_path, saved := engine.tee_save_raw(cfg.tee_dir, cfg.run_argv[0], combined, alloc); saved {
+			out = engine.tee_append_pointer(out, tee_path, orig_tokens, alloc)
+			if tok_ok {
+				final_tokens = engine.count_tokens(&tok, out)
+			}
+		}
+	}
+
+	elapsed_us := u64(time.duration_microseconds(time.since(t_start)))
+
+	if len(out) > 0 {
+		_, _ = os.write_string(os.stdout, out)
+		if out[len(out) - 1] != '\n' {
+			_, _ = os.write_string(os.stdout, "\n")
+		}
+	}
+
+	if !cfg.no_metrics && len(cfg.metrics_file) > 0 && orig_tokens > 0 {
+		store := engine.Telemetry_Store{metrics_path = cfg.metrics_file}
+		engine.telemetry_record_event(&store, engine.Telemetry_Record{
+			timestamp_unix      = time.to_unix_seconds(time.now()),
+			mode                = "run",
+			label               = cmd_hint,
+			tokens_original     = u64(orig_tokens),
+			tokens_after_filter = u64(final_tokens),
+			tokens_after_prune  = u64(final_tokens),
+			tokens_final        = u64(final_tokens),
+			elapsed_us          = elapsed_us,
+		}, alloc)
+	}
+
+	if cfg.filter_stats {
+		saved := int(orig_tokens) - int(final_tokens)
+		if saved < 0 {
+			saved = 0
+		}
+		pct: f64 = 0.0
+		if orig_tokens > 0 {
+			pct = f64(saved) / f64(orig_tokens) * 100.0
+		}
+		fmt.eprintfln(
+			"[context-engine run] exit=%d | kind=%v | %d -> %d tok (-%.1f%%) | %d -> %d B | %d us",
+			state.exit_code,
+			fres.kind_applied,
+			orig_tokens,
+			final_tokens,
+			pct,
+			len(combined),
+			len(out),
+			elapsed_us,
+		)
+	}
+
+	if state.exit_code != 0 {
+		os.exit(state.exit_code)
+	}
+}
+
+run_discover :: proc(cfg: Config) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		fmt.eprintln("Erro: falha ao inicializar arena")
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	report := engine.discover_report_init(alloc)
+
+	if len(cfg.discover_path) > 0 {
+		engine.discover_scan_path(cfg.discover_path, &report, alloc)
+	} else {
+		if home, hok := os.lookup_env("HOME", alloc); hok && len(home) > 0 {
+			h := strings.trim_right(home, "/")
+			candidates := []string{
+				fmt.aprintf("%s/.zsh_history", h, allocator = alloc),
+				fmt.aprintf("%s/.bash_history", h, allocator = alloc),
+				fmt.aprintf("%s/.claude/projects", h, allocator = alloc),
+			}
+			for p in candidates {
+				engine.discover_scan_path(p, &report, alloc)
+			}
+		}
+	}
+
+	engine.discover_sort_categories(&report)
+
+	fmt.println("\x1b[1;36m==========================================================\x1b[0m")
+	fmt.println("\x1b[1;36m  Context Engine — Missed Savings Discovery (`discover`)  \x1b[0m")
+	fmt.println("\x1b[1;36m==========================================================\x1b[0m")
+	fmt.printfln("Arquivos analisados:     %d", report.files_scanned)
+	if report.commands_total > 0 {
+		elig := report.commands_adopted + report.commands_missed
+		adopt_pct: f64 = (elig > 0) ? (f64(report.commands_adopted) / f64(elig) * 100.0) : 0.0
+		fmt.printfln("Comandos de shell lidos: %d (adotados: %d | sem filtro: %d | adoção: %.1f%%)",
+			report.commands_total, report.commands_adopted, report.commands_missed, adopt_pct)
+	}
+	if report.payloads_scanned > 0 {
+		fmt.printfln("Payloads JSONL medidos:  %d", report.payloads_scanned)
+	}
+
+	usd_missed := f64(report.est_saved_tokens) / 1_000_000.0 * cfg.gain_cost_per_m
+	pct: f64 = (report.est_orig_tokens > 0) ? (f64(report.est_saved_tokens) / f64(report.est_orig_tokens) * 100.0) : 0.0
+	fmt.printfln("Economia recuperável:    \x1b[1;33m~%d tokens (%.1f%%)\x1b[0m  (@ $%.2f/1M = \x1b[1;32m$%.4f\x1b[0m)",
+		report.est_saved_tokens, pct, cfg.gain_cost_per_m, usd_missed)
+
+	if len(report.categories) > 0 {
+		fmt.println("\n--- Principais Oportunidades ---")
+		fmt.println("Categoria            | Ocorr. | Orig est. | Economia est.")
+		fmt.println("---------------------|--------|-----------|--------------")
+		limit := min(len(report.categories), 12)
+		for cat in report.categories[:limit] {
+			fmt.printfln("%-20s | %-6d | %-9d | %d tok", cat.name, cat.count, cat.est_orig_tokens, cat.est_saved_tokens)
+		}
+		fmt.println("\nDica: rode `context-engine init -target claude -g` ou `eval \"$(context-engine init -target shell)\"`")
+	} else {
+		fmt.println("\nNenhuma oportunidade pendente encontrada no caminho informado.")
+	}
+}
+
 main :: proc() {
 	cfg := parse_cli_args()
 	switch cfg.cmd {
@@ -763,10 +1044,14 @@ main :: proc() {
 		print_help()
 	case "chat":
 		run_chat(cfg)
+	case "run":
+		run_exec(cfg)
 	case "filter":
 		run_filter(cfg)
 	case "gain":
 		run_gain(cfg)
+	case "discover":
+		run_discover(cfg)
 	case "init":
 		run_init(cfg)
 	case "serve":

@@ -64,9 +64,10 @@ Server_Config :: struct {
 	max_tool_output_tokens: int,    // default 1024 no modo agent
 	tool_recency_decay:     f32,    // default 0.35 no modo agent
 	atomic_tool_pairing:    bool,   // default true no modo agent
-	enable_tool_filter:     bool,   // default true no modo agent (compressor RTK-inspired)
-	tee_dir:                string, // se != "", salva outputs brutos comprimidos em disco
+	enable_tool_filter:     bool,             // default true no modo agent (compressor RTK-inspired)
+	tee_dir:                string,           // se != "", salva outputs brutos comprimidos em disco
 	telemetry:              ^Telemetry_Store, // opcional: métricas acumuladas + persistência TSV
+	cache:                  ^Message_Cache,   // opcional: cache incremental de BPE + Term_Stats (Fase 9)
 }
 
 // Faz parse da linha de requisição e headers HTTP/1.1 a partir de `header` (até \r\n\r\n).
@@ -393,17 +394,17 @@ server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
 
 	// GET /health ou GET /
 	if req.head.method == .GET && (req.head.path == "/health" || req.head.path == "/") {
-		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.1"}`)
+		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.3"}`)
 		return
 	}
 
-	// GET /stats — telemetria acumulada do daemon
+	// GET /stats — telemetria acumulada do daemon (incluindo cache incremental)
 	if req.head.method == .GET && req.head.path == "/stats" {
 		summary: Telemetry_Summary
 		if cfg.telemetry != nil {
 			summary = cfg.telemetry.summary
 		}
-		stats_json := telemetry_summary_json(summary, alloc)
+		stats_json := telemetry_summary_json(summary, alloc, cfg.cache)
 		http_write_response(socket, 200, "OK", "application/json", stats_json)
 		return
 	}
@@ -519,9 +520,10 @@ server_handle_chat_completions :: proc(
 		}
 	}
 
-	// 2. Ingestão no Chat_Context (com filtragem determinística + truncamento + tee)
+	// 2. Ingestão no Chat_Context (com filtragem determinística + truncamento + tee + cache incremental)
 	ctx := chat_context_init(alloc, len(chat_req.messages))
 	tokens_original: u32 = 0
+	cache_hits := 0
 	for m in chat_req.messages {
 		tc_slice: []Tool_Call = nil
 		if len(m.tool_calls) > 0 {
@@ -566,7 +568,9 @@ server_handle_chat_completions :: proc(
 			}
 		}
 
-		push_message(&ctx, cfg.tokenizer, m.role, content, m.tool_call_id, m.name, tc_slice)
+		if push_message_cached(&ctx, cfg.tokenizer, cfg.cache, m.role, content, m.tool_call_id, m.name, tc_slice) {
+			cache_hits += 1
+		}
 		if is_tool_msg && raw_tool_tokens > 0 {
 			tokens_original += raw_tool_tokens
 		} else {
@@ -623,7 +627,7 @@ server_handle_chat_completions :: proc(
 	}
 
 	// 5. Telemetria nos headers (alocados na arena da requisição)
-	telemetry := make([dynamic]string, 0, 7, alloc)
+	telemetry := make([dynamic]string, 0, 8, alloc)
 	append(&telemetry, fmt.aprintf("X-Tokens-Original: %d", tokens_original, allocator = alloc))
 	append(&telemetry, fmt.aprintf("X-Tokens-Filtered: %d", tokens_filtered, allocator = alloc))
 	append(&telemetry, fmt.aprintf("X-Tokens-Pruned: %d", tokens_pruned, allocator = alloc))
@@ -634,6 +638,9 @@ server_handle_chat_completions :: proc(
 		append(&telemetry, fmt.aprintf("X-Tokens-Saved-Percent: %.1f%%", pct, allocator = alloc))
 	}
 	append(&telemetry, fmt.aprintf("X-Context-Engine-Us: %d", elapsed_us, allocator = alloc))
+	if cfg.cache != nil {
+		append(&telemetry, fmt.aprintf("X-Context-Cache-Hits: %d/%d", cache_hits, len(chat_req.messages), allocator = alloc))
+	}
 
 	// 6. Upstream payload com suporte a histórico TOON + cauda nativa segura em modo agent
 	upstream_b := strings.builder_make(alloc)

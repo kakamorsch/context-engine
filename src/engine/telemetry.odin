@@ -218,7 +218,7 @@ telemetry_avg_elapsed_us :: proc(s: Telemetry_Summary) -> f64 {
 }
 
 // Serializa o resumo em JSON compacto para o endpoint GET /stats.
-telemetry_summary_json :: proc(s: Telemetry_Summary, allocator: mem.Allocator) -> string {
+telemetry_summary_json :: proc(s: Telemetry_Summary, allocator: mem.Allocator, cache: ^Message_Cache = nil) -> string {
 	b := strings.builder_make(allocator)
 	strings.write_byte(&b, '{')
 	fmt.sbprintf(&b, `"requests":%d,`, s.total_requests)
@@ -230,6 +230,9 @@ telemetry_summary_json :: proc(s: Telemetry_Summary, allocator: mem.Allocator) -
 	fmt.sbprintf(&b, `"tokens_saved_toon":%d,`, s.tokens_saved_toon)
 	fmt.sbprintf(&b, `"saved_percent":%.2f,`, telemetry_saved_percent(s))
 	fmt.sbprintf(&b, `"avg_latency_us":%.1f`, telemetry_avg_elapsed_us(s))
+	if cache != nil {
+		fmt.sbprintf(&b, `,"cache_hits":%d,"cache_misses":%d,"cache_evictions":%d`, cache.hits, cache.misses, cache.evictions)
+	}
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)
 }

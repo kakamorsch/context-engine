@@ -66,6 +66,20 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   - Subcomando `init` (`hooks.odin` + `main.odin`) para Claude Code (`PreToolUse`),
     Hermes Agent e Shell (`ce-run`/`ce-read`/`ce-gain`). 68 testes passando;
     ciclo típico (32KB) p50 ~0,74ms / p99 ~0,88ms (< 1ms).
+- **Fase 9 implementada**: Cache incremental de tokenização (`Message_Cache`) +
+  wrapper CLI `run` + auditoria `discover`:
+  - `Message_Cache` (`src/engine/cache.odin`): tabela plana power-of-two de
+    capacidade limitada (default 2048 slots, fingerprint 128-bit + len)
+    memorizando `token_count` e `Term_Stats` entre turnos HTTP; integrado no
+    proxy (`server.odin` + header `X-Context-Cache-Hits` + métricas em
+    `GET /stats`). Derruba o cenário pesado (100 msgs / 200KB) de ~4,35ms para
+    **p50 ~0,48ms / p99 ~0,54ms (< 1ms)**.
+  - Subcomando `run` (`main.odin`): executa comandos filhos diretamente via
+    `os.process_exec`, filtra stdout+stderr (com tee opcional em falha) e
+    preserva exatamente o exit code (estilo `rtk <cmd>`).
+  - Subcomando `discover` (`src/engine/discover.odin` + `main.odin`): audita
+    `.zsh_history`/`.bash_history` e transcrições JSONL de sessões para medir
+    adoção e oportunidades perdidas de economia. 72 testes passando.
 
 ## Regras de código (DOD)
 
