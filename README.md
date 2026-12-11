@@ -320,5 +320,5 @@ src/engine/   package engine (memory, context, tokenizer, relevance, window,
               telemetry, hooks, cache, discover, rules + testes)
 bench/        benchmark do pipeline (Fases 1–4, 7–9)
 data/         vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
-docs/superpowers/plans/   planos de implementação por fase
+docs/         ROADMAP.md, reportes técnicos, benchmarks NIaH e planos por fase
 ```
