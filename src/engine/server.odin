@@ -196,6 +196,20 @@ extract_json_field_raw :: proc(json_str: string, field_name: string) -> string {
 	}
 
 	open_char := val_part[0]
+	if open_char == '"' {
+		escaped := false
+		for i in 1 ..< len(val_part) {
+			c := val_part[i]
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				return val_part[:i + 1]
+			}
+		}
+		return ""
+	}
 	close_char: u8 = 0
 	if open_char == '[' {
 		close_char = ']'
@@ -800,11 +814,18 @@ server_handle_chat_completions :: proc(
 
 	upstream_body := strings.to_string(upstream_b)
 
-	// Headers upstream (corrige encaminhamento de Authorization com prefixo explícito)
+	// Headers upstream: se o cliente enviou placeholder local (ex.: Hermes `no-key-required`),
+	// prefere `cfg.upstream_key` quando configurado no daemon.
 	upstream_headers := make([dynamic]string, 0, 2, alloc)
 	append(&upstream_headers, "Content-Type: application/json")
-	if req.head.authorization != "" {
-		append(&upstream_headers, strings.concatenate({"Authorization: ", req.head.authorization}, alloc))
+	client_auth := req.head.authorization
+	is_placeholder_auth := strings.equal_fold(client_auth, "Bearer no-key-required") ||
+		strings.equal_fold(client_auth, "Bearer local") ||
+		strings.equal_fold(client_auth, "Bearer dummy") ||
+		strings.equal_fold(client_auth, "Bearer context-engine") ||
+		strings.equal_fold(client_auth, "Bearer ollama")
+	if client_auth != "" && !(is_placeholder_auth && cfg.upstream_key != "") {
+		append(&upstream_headers, strings.concatenate({"Authorization: ", client_auth}, alloc))
 	} else if cfg.upstream_key != "" {
 		append(&upstream_headers, strings.concatenate({"Authorization: Bearer ", cfg.upstream_key}, alloc))
 	}
