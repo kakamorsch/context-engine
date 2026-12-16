@@ -351,3 +351,21 @@ test_prefix_cache_checkpoint_preserves_first_user_and_assistant_conclusions :: p
 	testing.expect(t, strings.contains(all, "checkout-api-v4.12.3"), "checkpoint deve preservar conclusao intermediaria do assistente")
 	testing.expect(t, strings.contains(all, "redis-session-03"), "cauda ativa deve permanecer intacta")
 }
+
+@(test)
+test_passthrough_read_tool_classification :: proc(t: ^testing.T) {
+	// Leituras de documento/skill não podem ser tratadas como log ruidoso de terminal
+	is_doc, is_tee := is_passthrough_read_tool("read_file", `read_file {"path":"resume.md"}`, "/tmp/ce-tee")
+	testing.expect(t, is_doc && !is_tee, "read_file deve ser passthrough de documento")
+
+	is_doc2, is_tee2 := is_passthrough_read_tool("skill_view", `skill_view {"name":"resume-engineering"}`, "/tmp/ce-tee")
+	testing.expect(t, is_doc2 && !is_tee2, "skill_view deve ser passthrough de documento")
+
+	// Leitura de arquivo salvo no tee_dir deve ser marcada como is_tee para impedir tee recursivo
+	is_doc3, is_tee3 := is_passthrough_read_tool("terminal", `terminal {"cmd":"cat /tmp/ce-tee/terminal_abc.log"}`, "/tmp/ce-tee")
+	testing.expect(t, is_doc3 && is_tee3, "leitura dentro do tee_dir deve ser is_tee_read")
+
+	// Execução normal de terminal continua recebendo compressão RTK completa
+	is_doc4, is_tee4 := is_passthrough_read_tool("terminal", `terminal {"cmd":"cargo test"}`, "/tmp/ce-tee")
+	testing.expect(t, !is_doc4 && !is_tee4, "terminal normal deve passar pelo compressor RTK")
+}

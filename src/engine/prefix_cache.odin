@@ -146,17 +146,44 @@ session_fingerprint_128 :: proc(messages: []Message) -> (h1, h2: u64) {
 	return h1, h2
 }
 
-// Encontra índice seguro de início da cauda nativa preservando os últimos 2 turnos
-// sem deixar `role: "tool"` órfão no começo da cauda.
+// Encontra índice seguro de início da cauda nativa preservando o conjunto de trabalho
+// recente (até `tail_cap` tokens, mínimo 2 mensagens) sem deixar `role: "tool"` órfão
+// no começo da cauda. Evita amnésia mid-turn quando o agente lê vários arquivos antes
+// de produzir a resposta final.
 @(private)
-find_safe_tail_start :: proc(messages: []Message, start_after_system: int) -> int {
+find_safe_tail_start :: proc(messages: []Message, scores: []Message_Score, start_after_system: int, tail_cap: u32) -> int {
 	n := len(messages)
 	if n <= start_after_system + 2 {
 		return start_after_system
 	}
+	// Começa garantindo ao menos as 2 últimas mensagens (alinhadas fora de `role: "tool"`).
 	tail_start := n - 2
 	for tail_start > start_after_system && messages[tail_start].role == "tool" {
 		tail_start -= 1
+	}
+
+	// Expande a cauda para trás dentro do limite `tail_cap` preservando leituras recentes
+	// do turno ativo, mantendo ao menos 2 mensagens antigas para formar o checkpoint.
+	acc: u32 = 0
+	for i in tail_start ..< n {
+		acc += scores[i].token_count
+	}
+	min_old_keep := start_after_system + 2
+	for tail_start > min_old_keep {
+		cand := tail_start - 1
+		// Recua o grupo atômico inteiro caso `cand` seja `role: "tool"`
+		for cand > min_old_keep && messages[cand].role == "tool" {
+			cand -= 1
+		}
+		group_toks: u32 = 0
+		for i in cand ..< tail_start {
+			group_toks += scores[i].token_count
+		}
+		if acc + group_toks > tail_cap {
+			break
+		}
+		acc += group_toks
+		tail_start = cand
 	}
 	return tail_start
 }
@@ -263,7 +290,9 @@ build_cache_friendly_messages :: proc(
 	new_cp_tokens: u32 = 0
 
 	if len(out_msgs) == 0 {
-		tail_start := find_safe_tail_start(ctx.messages[:], start_old)
+		non_sys := (budget > sys_tokens) ? (budget - sys_tokens) : 0
+		tail_cap := u32(f32(non_sys) * 0.45)
+		tail_start := find_safe_tail_start(ctx.messages[:], ctx.scores[:], start_old, tail_cap)
 		tail_tokens: u32 = 0
 		for i in tail_start ..< n {
 			tail_tokens += ctx.scores[i].token_count

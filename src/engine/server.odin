@@ -489,6 +489,28 @@ proxy_stream_callback :: proc(user: rawptr, chunk: []u8) {
 	}
 }
 
+// Identifica ferramentas de leitura intencional de documentos/skills/arquivos
+// (ou leitura de arquivos já salvos em `tee_dir`), que NÃO devem sofrer filtragem
+// com perda nem truncamento agressivo de log de terminal — caso contrário agentes
+// entram em loop re-lendo o mesmo arquivo repetidamente.
+@(private)
+is_passthrough_read_tool :: proc(tool_name, cmd_hint, tee_dir: string) -> (is_doc_read: bool, is_tee_read: bool) {
+	if len(tee_dir) > 0 && strings.contains(cmd_hint, tee_dir) {
+		return true, true
+	}
+	if strings.equal_fold(tool_name, "read_file") ||
+		strings.equal_fold(tool_name, "view_file") ||
+		strings.equal_fold(tool_name, "get_file") ||
+		strings.equal_fold(tool_name, "file_read") ||
+		strings.equal_fold(tool_name, "skill_view") ||
+		strings.equal_fold(tool_name, "skills_list") ||
+		strings.equal_fold(tool_name, "load_skill") ||
+		strings.equal_fold(tool_name, "read") {
+		return true, false
+	}
+	return false, false
+}
+
 // Processa requisições de chat completions através do pipeline Context Engine
 server_handle_chat_completions :: proc(
 	socket: net.TCP_Socket,
@@ -571,6 +593,19 @@ server_handle_chat_completions :: proc(
 				cmd_hint = h
 			}
 
+			is_doc_read, is_tee_read := is_passthrough_read_tool(m.name, cmd_hint, cfg.tee_dir)
+			effective_max_tool_tokens := max_tool_tokens
+			if is_doc_read && effective_max_tool_tokens > 0 {
+				// Documentos/skills lidos intencionalmente recebem teto generoso (ex.: 1/3 do budget
+				// ou 8x max_tool_tokens) para nunca mutilar CVs, SKILL.md ou especificações.
+				doc_cap := max(effective_max_tool_tokens * 8, int(budget / 3))
+				if is_tee_read {
+					// Leitura explícita de um arquivo salvo no tee_dir nunca deve ser re-truncada
+					doc_cap = max(doc_cap, int(budget / 2))
+				}
+				effective_max_tool_tokens = doc_cap
+			}
+
 			was_filtered := false
 			was_truncated := false
 			tf_hit := false
@@ -580,7 +615,7 @@ server_handle_chat_completions :: proc(
 					cfg.tool_filter_cache,
 					raw_content,
 					cmd_hint,
-					max_tool_tokens,
+					effective_max_tool_tokens,
 					alloc,
 				); hit {
 					raw_tool_tokens = c_raw
@@ -595,25 +630,35 @@ server_handle_chat_completions :: proc(
 				raw_tool_tokens = count_tokens(cfg.tokenizer, raw_content)
 
 				if tool_filter_active && len(content) > 0 {
-					fopts := filter_options_default(cmd_hint)
-					fopts.rules = cfg.rules
-					fres := filter_tool_output(content, fopts, alloc)
-					if fres.was_modified {
-						content = fres.content
-						was_filtered = true
+					if is_doc_read {
+						// Apenas limpeza sem perda (ANSI/CR) para leituras diretas de documentos/skills
+						stripped, smod := strip_ansi_and_cr(content, alloc)
+						if smod {
+							content = stripped
+							was_filtered = true
+						}
+					} else {
+						fopts := filter_options_default(cmd_hint)
+						fopts.rules = cfg.rules
+						fres := filter_tool_output(content, fopts, alloc)
+						if fres.was_modified {
+							content = fres.content
+							was_filtered = true
+						}
 					}
 				}
 
-				if max_tool_tokens > 0 {
+				if effective_max_tool_tokens > 0 {
 					before_trunc := content
-					content = truncate_tool_output(content, max_tool_tokens, cfg.tokenizer, alloc)
+					content = truncate_tool_output(content, effective_max_tool_tokens, cfg.tokenizer, alloc)
 					if len(content) != len(before_trunc) {
 						was_truncated = true
 					}
 				}
 
 				// Tee recovery: salva output bruto em disco quando houve redução relevante
-				if len(cfg.tee_dir) > 0 && (was_truncated || (was_filtered && len(content) * 5 <= len(raw_content) * 4)) {
+				// (nunca re-salva tee se o agente já estava lendo um arquivo do próprio tee_dir).
+				if !is_tee_read && len(cfg.tee_dir) > 0 && (was_truncated || (was_filtered && len(content) * 5 <= len(raw_content) * 4)) {
 					label := (len(m.name) > 0) ? m.name : m.tool_call_id
 					if tee_path, tok_ok := tee_save_raw(cfg.tee_dir, label, raw_content, alloc); tok_ok {
 						content = tee_append_pointer(content, tee_path, raw_tool_tokens, alloc)
@@ -625,7 +670,7 @@ server_handle_chat_completions :: proc(
 						cfg.tool_filter_cache,
 						raw_content,
 						cmd_hint,
-						max_tool_tokens,
+						effective_max_tool_tokens,
 						raw_tool_tokens,
 						content,
 						was_filtered,
