@@ -13,7 +13,7 @@ muito bem-vindos!
 Execute sempre a partir da **raiz do repositório** (os caminhos em `data/` são relativos ao diretório atual):
 
 ```sh
-# Suíte completa de testes unitários e de integração local (83 testes, memory tracking ativo)
+# Suíte completa de testes unitários e de integração local (85 testes, memory tracking ativo)
 odin test src/engine
 
 # Compilação otimizada do binário
@@ -21,6 +21,10 @@ odin build . -out:context-engine -o:speed
 
 # Benchmark completo (latência, serialização, SSE, filtros, cache, eval 12 tarefas e FinOps KV Cache)
 odin run bench -o:speed
+
+# Eval ponta a ponta ao vivo contra qualquer endpoint OpenAI-compatible (raw vs classic vs cache_friendly)
+CE_EVAL_URL=https://api.minimax.io/v1/chat/completions CE_EVAL_MODEL=MiniMax-M3 CE_EVAL_API_KEY=... \
+  python3 scripts/eval_e2e.py --budget 3000
 ```
 
 Teste opcional de integração HTTPS real (pulado por padrão):

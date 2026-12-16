@@ -161,6 +161,27 @@ Medido em x86_64 (CachyOS, Odin `dev-2026-10`, `-o:speed`), 1000 iterações, ci
 
 Leitura chave: reescrever o prefixo em TOON a cada turno (linha 2) quebra o KV cache (0% read) e pode custar **+11,9% mais caro** que o raw com cache na Anthropic. O modo **Cache-Friendly da Fase 12** (linha 4) recupera **89,1% de KV cache read**, derruba o custo na Anthropic em **−79,1%** (5,3× mais barato que o proxy clássico) e mantém o pico por turno estritamente dentro do budget (`4.017 ≤ 4096` vs. `28.843` raw).
 
+**3. Eval ponta a ponta ao vivo com LLM real (`MiniMax-M3`, `scripts/eval_e2e.py`):**
+Executado contra `https://api.minimax.io/v1/chat/completions` (`temperature=0`, `stream=true` + `stream_options={"include_usage":true}`), medindo `prompt_tokens` e `prompt_tokens_details.cached_tokens` diretamente da API upstream (`budget=3000`, `max-tool-tokens=900`):
+
+*Bloco A — Precisão `pass@1` em 8 tarefas de engenharia com ruído pesado (`cargo test`, `pytest`, `git diff`, `kubectl OOMKilled`, `terraform plan`, `FATAL` intermediário em log, `clippy E0382`, assinatura Go):*
+
+| Modo | Pass@1 | Prompt Tokens (API) | Redução | TTFT Médio |
+|---|---:|---:|---:|---:|
+| `raw` (direto upstream) | **8/8 (100%)** | 35.006 | ref | 1.114 ms |
+| `classic` (`-no-cache-friendly`) | **8/8 (100%)** | 9.392 | −73,2% | 958 ms |
+| **`cache_friendly` (Fase 12)** | **8/8 (100%)** | **9.269** | **−73,5%** | **793 ms** |
+
+*Bloco B — Sessão ReAct de 10 turnos (KV Prompt Caching real da API + recall multi-hop PT↔EN combinando Turno 1 + Turno 4 + Turno 9):*
+
+| Modo | Multi-Hop | Prompt Tokens | KV Cached (API) | KV Hit % | Pico/Turno | TTFT Médio | Custo Efetivo* |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `raw` (direto upstream) | **5/5 (100%)** | 227.262 | 184.704 | 81,3% | 42.236 | 1.235 ms | 61.028 (ref) |
+| `classic` (`-no-cache-friendly`) | **5/5 (100%)** | 29.560 | 2.828 | **9,6%** | 3.597 | 878 ms | 27.015 (−55,7%) |
+| **`cache_friendly` (Fase 12)** | **5/5 (100%)** | **27.142** | **18.366** | **67,7%** | **3.404** | **959 ms** | **10.613 (−82,6%)** |
+
+*\* Custo efetivo equivalente em tokens de entrada = `(prompt_tokens − cached_tokens) + 0,10 × cached_tokens` (tier de leitura KV `0,1×`). Em turnos com reuso de checkpoint congelado (Turnos 7, 9 e 10), o KV Hit real reportado pela API do MiniMax atingiu **89,6% → 91,9% → 96,1%** mantendo **5/5 (100%)** no recall multi-hop.*
+
 ---
 
 ## Layout do Código
@@ -183,11 +204,14 @@ src/engine/               package engine:
   rules.odin              regras declarativas externas (INI/TOML leve)
   tee.odin                recovery em disco (lazy-load)
   telemetry.odin          métricas persistentes TSV e /stats
-  cache.odin              Message_Cache incremental thread-safe
+  cache.odin              Message_Cache e Tool_Filter_Cache thread-safe
+  prefix_cache.odin       Prefix_Cache (checkpoints TOON congelados em lote c/ histerese)
+  eval.odin               eval determinístico de 12 tarefas + simulador FinOps KV Cache
   discover.odin           auditoria de shell history e transcrições JSONL
   hooks.odin              geradores/instaladores (Claude Code, Hermes, pi.dev, OpenClaw, Shell)
-  *_test.odin             suíte de 78 testes automatizados (core:testing)
+  *_test.odin             suíte de 85 testes automatizados (core:testing)
 bench/                    benchmark do pipeline completo
+scripts/eval_e2e.py       eval ponta a ponta ao vivo (raw vs classic vs cache_friendly)
 data/                     vocab.bpe (cl100k_base), test_vocab.bpe (fixture)
 docs/                     ARCHITECTURE.md, ROADMAP.md, reportes técnicos, planos por fase
 ```

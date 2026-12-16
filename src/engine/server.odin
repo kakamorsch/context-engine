@@ -562,13 +562,19 @@ server_handle_chat_completions :: proc(
 			tf_hit := false
 
 			if cfg.tool_filter_cache != nil && len(raw_content) > 0 {
-				raw_tool_tokens, content, was_filtered, was_truncated, tf_hit = tool_filter_cache_lookup(
+				if c_raw, c_filt, c_was_f, c_was_t, hit := tool_filter_cache_lookup(
 					cfg.tool_filter_cache,
 					raw_content,
 					cmd_hint,
 					max_tool_tokens,
 					alloc,
-				)
+				); hit {
+					raw_tool_tokens = c_raw
+					content = c_filt
+					was_filtered = c_was_f
+					was_truncated = c_was_t
+					tf_hit = true
+				}
 			}
 
 			if !tf_hit {
@@ -664,7 +670,7 @@ server_handle_chat_completions :: proc(
 	} else {
 		if len(ctx.messages) > 1 {
 			rank_messages(&ctx, len(ctx.messages) - 1, alloc, tool_lambda = tool_lambda, entity_boost = entity_boost)
-			_ = window_enforce(&ctx, budget, alloc, atomic_tool_pairing = atomic_pairing)
+			_ = window_enforce(&ctx, budget, alloc, atomic_tool_pairing = atomic_pairing, anchor_first_user = is_agent_mode)
 		}
 		tokens_after_prune = total_tokens(&ctx)
 		if tokens_after_filter > tokens_after_prune {
@@ -775,6 +781,14 @@ server_handle_chat_completions :: proc(
 	if len(tools_raw) > 0 {
 		strings.write_string(&upstream_b, `,"tools":`)
 		strings.write_string(&upstream_b, tools_raw)
+	}
+	if tc_raw := extract_json_field_raw(string(req.body), "tool_choice"); len(tc_raw) > 0 {
+		strings.write_string(&upstream_b, `,"tool_choice":`)
+		strings.write_string(&upstream_b, tc_raw)
+	}
+	if so_raw := extract_json_field_raw(string(req.body), "stream_options"); len(so_raw) > 0 {
+		strings.write_string(&upstream_b, `,"stream_options":`)
+		strings.write_string(&upstream_b, so_raw)
 	}
 	if t, t_ok := chat_req.temperature.?; t_ok {
 		fmt.sbprintf(&upstream_b, `,"temperature":%f`, t)

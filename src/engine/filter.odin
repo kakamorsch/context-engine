@@ -578,8 +578,69 @@ strip_leading_timestamp :: proc(line: string) -> string {
 	return s
 }
 
+// Detecta linhas rotineiras de log (INFO/DEBUG/TRACE/NOTICE) sem sinal de erro,
+// elegíveis para deduplicação por template (normalizando dígitos e IDs variáveis).
+@(private)
+is_routine_log_line :: proc(norm: string) -> bool {
+	if is_high_signal_error_line(norm) {
+		return false
+	}
+	return strings.has_prefix(norm, "INFO") ||
+		strings.has_prefix(norm, "DEBUG") ||
+		strings.has_prefix(norm, "TRACE") ||
+		strings.has_prefix(norm, "NOTICE") ||
+		strings.contains(norm, " INFO ") ||
+		strings.contains(norm, " DEBUG ") ||
+		strings.contains(norm, " TRACE ")
+}
+
+// Hash FNV-1a de template em registradores (zero alocação) para linhas INFO/DEBUG:
+// colapsa sequências de dígitos e valores de `req_id=`/`request_id=`/`trace_id=`/`span_id=`.
+@(private)
+fnv1a_log_template_64 :: proc(norm: string) -> u64 {
+	h: u64 = 14695981039346656037
+	n := len(norm)
+	i := 0
+	in_digits := false
+	for i < n {
+		c := norm[i]
+		// Após `=` em chaves de ID/tempo (`req_id=...`, `latency_ms=...`), normaliza o valor
+		if c == '=' && i > 0 {
+			h = (h ~ u64('=')) * 1099511628211
+			in_digits = false
+			// Checa se é chave variável comum (termina em _id, id, ms, depth, count, seq, port)
+			is_var_key := (i >= 2 && norm[i - 2:i] == "id") ||
+				(i >= 3 && norm[i - 3:i] == "_ms") ||
+				(i >= 5 && norm[i - 5:i] == "depth") ||
+				(i >= 5 && norm[i - 5:i] == "conns") ||
+				(i >= 5 && norm[i - 5:i] == "count")
+			i += 1
+			if is_var_key {
+				h = (h ~ u64('#')) * 1099511628211
+				for i < n && norm[i] != ' ' && norm[i] != '\t' && norm[i] != ',' && norm[i] != ';' {
+					i += 1
+				}
+			}
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			if !in_digits {
+				h = (h ~ u64('#')) * 1099511628211
+				in_digits = true
+			}
+			i += 1
+			continue
+		}
+		in_digits = false
+		h = (h ~ u64(c)) * 1099511628211
+		i += 1
+	}
+	return h
+}
+
 // Deduplica linhas consecutivas idênticas (ou equivalentes após normalizar timestamp),
-// colapsa linhas repetidas de alta frequência (>= 3x em logs intercalados), e remove
+// colapsa linhas repetidas de alta frequência (>= 3x em logs intercalados) incluindo
+// templates rotineiros de INFO/DEBUG sem nunca ocultar linhas de erro/alerta, e remove
 // excesso de linhas vazias / separadores decorativos.
 dedup_log_lines :: proc(input: string, allocator: mem.Allocator) -> (out: string, deduped: int, modified: bool) {
 	lines := split_lines_zero_copy(input, allocator)
@@ -594,7 +655,12 @@ dedup_log_lines :: proc(input: string, allocator: mem.Allocator) -> (out: string
 	for i in 0 ..< n {
 		norm := strip_leading_timestamp(lines[i])
 		if len(norm) >= 12 {
-			h := fnv1a_64(norm)
+			if is_high_signal_error_line(lines[i]) {
+				// Erros críticos nunca são colapsados em alta frequência
+				hashes[i] = 0
+				continue
+			}
+			h := is_routine_log_line(norm) ? fnv1a_log_template_64(norm) : fnv1a_64(norm)
 			hashes[i] = h
 			freq[h] = freq[h] + 1
 		}

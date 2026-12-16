@@ -182,6 +182,7 @@ window_enforce :: proc(
 	allocator: mem.Allocator,
 	alpha := RECENCY_ALPHA,
 	atomic_tool_pairing := false,
+	anchor_first_user := false,
 ) -> (pruned: int) {
 	n := len(ctx.messages)
 	total := total_tokens(ctx)
@@ -192,6 +193,14 @@ window_enforce :: proc(
 	is_anchor := make([]bool, n, allocator)
 	if ctx.messages[0].role == "system" {
 		is_anchor[0] = true
+	}
+	if anchor_first_user {
+		for i in 0 ..< n {
+			if ctx.messages[i].role == "user" {
+				is_anchor[i] = true
+				break
+			}
+		}
 	}
 	is_anchor[n - 1] = true
 

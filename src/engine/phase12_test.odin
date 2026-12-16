@@ -117,6 +117,30 @@ test_prefix_cache_batch_checkpoint_reused_across_turns :: proc(t: ^testing.T) {
 	testing.expect_value(t, creates, u64(created_count))
 }
 
+@(private)
+P12_Capture_Upstream :: struct {
+	listener:   net.TCP_Socket,
+	count:      int,
+	last_buf:   [8192]u8,
+	last_len:   int,
+}
+
+@(private)
+p12_capture_upstream_worker :: proc(data: rawptr) {
+	st := cast(^P12_Capture_Upstream)data
+	for _ in 0 ..< st.count {
+		client, _, err := net.accept_tcp(st.listener)
+		if err != nil {
+			break
+		}
+		n, _ := net.recv_tcp(client, st.last_buf[:])
+		st.last_len = n
+		resp := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+		net.send_tcp(client, transmute([]u8)resp)
+		net.close(client)
+	}
+}
+
 @(test)
 test_server_cache_friendly_headers_and_stats :: proc(t: ^testing.T) {
 	tok, tok_ok := tokenizer_load(TEST_VOCAB_PATH)
@@ -128,8 +152,8 @@ test_server_cache_friendly_headers_and_stats :: proc(t: ^testing.T) {
 	defer net.close(up_listener)
 	up_ep, _ := net.bound_endpoint(up_listener)
 
-	up_state := F9_Multi_Upstream{listener = up_listener, count = 2}
-	up_thr := thread.create_and_start_with_data(&up_state, f9_multi_upstream_worker)
+	up_state := P12_Capture_Upstream{listener = up_listener, count = 2}
+	up_thr := thread.create_and_start_with_data(&up_state, p12_capture_upstream_worker)
 	defer {
 		thread.join(up_thr)
 		thread.destroy(up_thr)
@@ -174,7 +198,7 @@ test_server_cache_friendly_headers_and_stats :: proc(t: ^testing.T) {
 
 	// Turno 1
 	{
-		body := `{"model":"m","stream":false,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"},{"role":"tool","tool_call_id":"c1","name":"bash","content":"test a ... ok\ntest b ... ok\ntest result: ok"}]}`
+		body := `{"model":"m","stream":false,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"},{"role":"tool","tool_call_id":"c1","name":"bash","content":"test a ... ok\ntest b ... ok\ntest result: ok"}]}`
 		c, derr := net.dial_tcp(px_addr)
 		testing.expect(t, derr == nil, "dial turn 1")
 		req := fmt.tprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
@@ -189,7 +213,7 @@ test_server_cache_friendly_headers_and_stats :: proc(t: ^testing.T) {
 
 	// Turno 2 (mesmo prefixo + 1 msg nova -> prefixo estável > 0 + tool_filter_cache hit!)
 	{
-		body := `{"model":"m","stream":false,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"},{"role":"tool","tool_call_id":"c1","name":"bash","content":"test a ... ok\ntest b ... ok\ntest result: ok"},{"role":"user","content":"world"}]}`
+		body := `{"model":"m","stream":false,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"},{"role":"tool","tool_call_id":"c1","name":"bash","content":"test a ... ok\ntest b ... ok\ntest result: ok"},{"role":"user","content":"world"}]}`
 		c, derr := net.dial_tcp(px_addr)
 		testing.expect(t, derr == nil, "dial turn 2")
 		req := fmt.tprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
@@ -199,6 +223,13 @@ test_server_cache_friendly_headers_and_stats :: proc(t: ^testing.T) {
 		resp := string(buf[:n])
 		testing.expect(t, strings.contains(resp, "X-Prefix-Stable-Tokens:") && !strings.contains(resp, "X-Prefix-Stable-Tokens: 0\r\n"), "turno 2 deve preservar prefixo estavel > 0")
 		net.close(c)
+	}
+
+	// Verifica que o upstream recebeu o conteúdo não-vazio da tool (regressão: cache miss não pode zerar content) e stream_options
+	{
+		captured := string(up_state.last_buf[:up_state.last_len])
+		testing.expect(t, strings.contains(captured, "test result: ok"), "upstream deve receber output da tool preservado apos miss no Tool_Filter_Cache")
+		testing.expect(t, strings.contains(captured, `"stream_options":{"include_usage":true}`), "upstream deve receber stream_options encaminhado")
 	}
 
 	// GET /stats deve expor prefix_stable_tokens e tool_filter_cache_hits
@@ -244,4 +275,79 @@ test_eval_suite_12_tasks_accuracy_and_finops_kv_cache :: proc(t: ^testing.T) {
 	testing.expect(t, cf_usd < raw_usd, "Fase 12 cache-friendly deve custar menos que Raw + KV Cache na Anthropic")
 	testing.expect(t, cf_usd < naive_usd, "Fase 12 cache-friendly deve custar menos que Proxy Classico (TOON todo turno) na Anthropic")
 	testing.expect(t, finops[3].total_cache_read_tok > finops[1].total_cache_read_tok, "Fase 12 deve ter muito mais KV cache reads que Proxy Classico")
+}
+
+@(test)
+test_filter_structured_info_log_template_dedup :: proc(t: ^testing.T) {
+	arena: Request_Arena
+	testing.expect(t, request_arena_init(&arena) == nil, "arena")
+	defer request_arena_destroy(&arena)
+	alloc := request_arena_allocator(&arena)
+
+	b := strings.builder_make(alloc)
+	for i in 0 ..< 60 {
+		if i == 30 {
+			strings.write_string(&b, "2026-12-16T15:42:09.104Z ERROR redis.sentinel node=redis-session-03 state=SDOWN reason=READONLY_QUORUM_LOST\n")
+		}
+		fmt.sbprintf(&b, "2026-12-16T15:%02d:%02d.%03dZ INFO  redis.sentinel req_id=req_%04d status=200 latency_ms=%d region=sa-east-1 ok=true\n",
+			i % 60, (i * 7) % 60, i, i, 11 + (i % 19))
+	}
+	raw := strings.to_string(b)
+
+	res := filter_tool_output(raw, filter_options_default("cat /var/log/redis-sentinel.log"), alloc)
+	testing.expect(t, res.was_modified, "deve colapsar linhas INFO por template")
+	testing.expect(t, len(res.content) * 10 < len(raw), "deve reduzir mais de 90% do log estruturado repetitivo")
+	testing.expect(t, strings.contains(res.content, "redis-session-03"), "nunca pode perder linha ERROR")
+	testing.expect(t, strings.contains(res.content, "READONLY_QUORUM_LOST"), "deve manter motivo do erro intacto")
+}
+
+@(test)
+test_prefix_cache_checkpoint_preserves_first_user_and_assistant_conclusions :: proc(t: ^testing.T) {
+	tok, tok_ok := tokenizer_load(TEST_VOCAB_PATH)
+	testing.expect(t, tok_ok, "vocab load")
+	defer tokenizer_destroy(&tok)
+
+	pc := prefix_cache_init(16)
+	defer prefix_cache_destroy(&pc)
+
+	arena: Request_Arena
+	testing.expect(t, request_arena_init(&arena) == nil, "arena")
+	defer request_arena_destroy(&arena)
+	alloc := request_arena_allocator(&arena)
+
+	ctx := chat_context_init(alloc, 32)
+	push_message(&ctx, &tok, "system", "System prompt for incident workflow.")
+	push_message(&ctx, &tok, "user", "INC-8472: CAB approval code KESTREL-914, failover cluster aurora-dr-sa-east-1.")
+	push_message(&ctx, &tok, "assistant", "Acknowledged INC-8472 with KESTREL-914.")
+
+	// Vários turnos antigos com outputs volumosos de tool + conclusões concisas do assistente
+	bulky_tool := strings.repeat("noisy passing line ok=true status=200\n", 18, alloc)
+	push_message(&ctx, &tok, "user", "Check canary log.")
+	push_message(&ctx, &tok, "tool", bulky_tool, "c1", "run_shell")
+	push_message(&ctx, &tok, "assistant", "Canary release checkout-api-v4.12.3 error_rate=14.8%.")
+
+	push_message(&ctx, &tok, "user", "Check clippy output.")
+	push_message(&ctx, &tok, "tool", bulky_tool, "c2", "run_shell")
+	push_message(&ctx, &tok, "assistant", "Blocking error E0382 on session_key.")
+
+	// Cauda ativa do turno atual
+	push_message(&ctx, &tok, "user", "Inspect redis log.")
+	push_message(&ctx, &tok, "tool", "ERROR redis-session-03 SDOWN", "c3", "run_shell")
+	push_message(&ctx, &tok, "user", "Give final handoff summary.")
+
+	// Budget apertado força checkpoint: destilação semântica deve descartar os `bulky_tool` antigos
+	// preservando 100% do 1º user (KESTREL-914) e das conclusões do assistente (checkout-api-v4.12.3)!
+	res := build_cache_friendly_messages(&ctx, &tok, &pc, 850, alloc, is_agent_mode = true, atomic_pairing = true, compact_ratio = 0.60)
+	testing.expect(t, res.checkpoint_created, "deve criar checkpoint ao estourar budget")
+
+	joined := strings.builder_make(alloc)
+	for m in res.out_messages {
+		strings.write_string(&joined, m.content)
+		strings.write_byte(&joined, '\n')
+	}
+	all := strings.to_string(joined)
+	testing.expect(t, strings.contains(all, "KESTREL-914"), "checkpoint deve ancorar o 1o user da sessao")
+	testing.expect(t, strings.contains(all, "aurora-dr-sa-east-1"), "checkpoint deve preservar cluster do 1o user")
+	testing.expect(t, strings.contains(all, "checkout-api-v4.12.3"), "checkpoint deve preservar conclusao intermediaria do assistente")
+	testing.expect(t, strings.contains(all, "redis-session-03"), "cauda ativa deve permanecer intacta")
 }

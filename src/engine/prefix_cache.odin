@@ -276,17 +276,57 @@ build_cache_friendly_messages :: proc(
 				ratio = DEFAULT_COMPACT_RATIO
 			}
 			batch_target := u32(f32(budget) * ratio)
+			// Garante um piso saudável para o checkpoint histórico (evita esmagar
+			// o checkpoint para ~100 tokens quando a cauda ativa atual é grande),
+			// mantendo folga de histerese dentro de 85% do budget para reuso futuro.
+			usable_budget := (budget > sys_tokens + tail_tokens + 64) ? (budget - sys_tokens - tail_tokens) : 32
+			max_cp_with_headroom := u32(f32(budget) * 0.85)
+			cp_cap: u32 = usable_budget
+			if max_cp_with_headroom > sys_tokens + tail_tokens + 32 {
+				cp_cap = min(cp_cap, max_cp_with_headroom - sys_tokens - tail_tokens)
+			} else {
+				cp_cap = max(u32(32), usable_budget / 2)
+			}
+			min_healthy_cp := (budget > sys_tokens) ? ((budget - sys_tokens) / 3) : 32
 			cp_budget: u32 = 32
 			if batch_target > sys_tokens + tail_tokens + 32 {
 				cp_budget = batch_target - sys_tokens - tail_tokens
-			} else if budget > sys_tokens + tail_tokens + 32 {
-				cp_budget = (budget - sys_tokens - tail_tokens) / 2
+			}
+			if cp_budget < min_healthy_cp {
+				cp_budget = min(min_healthy_cp, cp_cap)
+			}
+			if cp_budget < 32 {
+				cp_budget = 32
 			}
 
-			// Monta subcontexto [antigas + query] para ranquear por BM25 + podar atomicamente
+			// Destilação semântica para o checkpoint histórico:
+			// Se o bloco antigo excede `cp_budget`, removemos primeiro saídas brutas
+			// antigas de `role: "tool"` (e stubs `assistant` vazios só de `tool_calls`)
+			// cujas conclusões já foram sintetizadas nas respostas seguintes do assistente.
+			// Como o checkpoint é serializado em TOON (mensagem textual única), isso não
+			// gera orfandade de tool_call_id e preserva 100% dos objetivos iniciais e
+			// conclusões intermediárias do agente antes de podar qualquer turno humano/assistente.
+			old_total_tokens: u32 = 0
+			has_conversational := false
+			for i in start_old ..< tail_start {
+				old_total_tokens += ctx.scores[i].token_count
+				m := ctx.messages[i]
+				if m.role == "user" || (m.role == "assistant" && len(m.content) > 0) {
+					has_conversational = true
+				}
+			}
+			drop_stale_tools := (old_total_tokens > cp_budget) && has_conversational
+
+			// Monta subcontexto [antigas + query] para ranquear por BM25 + podar se ainda exceder
 			sub := chat_context_init(allocator, (tail_start - start_old) + 1)
 			for i in start_old ..< tail_start {
-				append(&sub.messages, ctx.messages[i])
+				m := ctx.messages[i]
+				if drop_stale_tools {
+					if m.role == "tool" || (m.role == "assistant" && len(m.content) == 0 && len(m.tool_calls) > 0) {
+						continue
+					}
+				}
+				append(&sub.messages, m)
 				sc := ctx.scores[i]
 				sc.msg_index = len(sub.messages) - 1
 				append(&sub.scores, sc)
@@ -301,8 +341,15 @@ build_cache_friendly_messages :: proc(
 			append(&sub.term_stats, ctx.term_stats[q_idx])
 
 			rank_messages(&sub, len(sub.messages) - 1, allocator, tool_lambda = tool_lambda, entity_boost = entity_boost)
-			// Budget do subcontexto inclui os tokens da query âncora (que será removida após a poda)
-			_ = window_enforce(&sub, cp_budget + q_sc.token_count, allocator, atomic_tool_pairing = atomic_pairing)
+			// Budget do subcontexto inclui os tokens da query âncora (que será removida após a poda).
+			// Sempre ancora a 1ª mensagem de usuário (tarefa/objetivo inicial da sessão).
+			_ = window_enforce(
+				&sub,
+				cp_budget + q_sc.token_count,
+				allocator,
+				atomic_tool_pairing = atomic_pairing && !drop_stale_tools,
+				anchor_first_user = true,
+			)
 
 			// Remove a query âncora do final de `sub`
 			old_surviving := sub.messages[:len(sub.messages) - 1]
