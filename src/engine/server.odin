@@ -498,14 +498,24 @@ is_passthrough_read_tool :: proc(tool_name, cmd_hint, tee_dir: string) -> (is_do
 	if len(tee_dir) > 0 && strings.contains(cmd_hint, tee_dir) {
 		return true, true
 	}
-	if strings.equal_fold(tool_name, "read_file") ||
-		strings.equal_fold(tool_name, "view_file") ||
-		strings.equal_fold(tool_name, "get_file") ||
-		strings.equal_fold(tool_name, "file_read") ||
-		strings.equal_fold(tool_name, "skill_view") ||
-		strings.equal_fold(tool_name, "skills_list") ||
-		strings.equal_fold(tool_name, "load_skill") ||
-		strings.equal_fold(tool_name, "read") {
+	// Clientes OpenAI-compatible (ex.: Hermes) frequentemente omitem `name` em `role: "tool"`
+	// e enviam apenas `tool_call_id`; nesses casos o nome real está no 1º token de `cmd_hint`.
+	name := tool_name
+	if len(name) == 0 && len(cmd_hint) > 0 {
+		if sp := strings.index_byte(cmd_hint, ' '); sp > 0 {
+			name = cmd_hint[:sp]
+		} else {
+			name = cmd_hint
+		}
+	}
+	if strings.equal_fold(name, "read_file") ||
+		strings.equal_fold(name, "view_file") ||
+		strings.equal_fold(name, "get_file") ||
+		strings.equal_fold(name, "file_read") ||
+		strings.equal_fold(name, "skill_view") ||
+		strings.equal_fold(name, "skills_list") ||
+		strings.equal_fold(name, "load_skill") ||
+		strings.equal_fold(name, "read") {
 		return true, false
 	}
 	return false, false

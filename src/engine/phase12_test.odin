@@ -365,6 +365,13 @@ test_passthrough_read_tool_classification :: proc(t: ^testing.T) {
 	is_doc3, is_tee3 := is_passthrough_read_tool("terminal", `terminal {"cmd":"cat /tmp/ce-tee/terminal_abc.log"}`, "/tmp/ce-tee")
 	testing.expect(t, is_doc3 && is_tee3, "leitura dentro do tee_dir deve ser is_tee_read")
 
+	// Quando cliente omite `name` em `role: "tool"` (padrão OpenAI/Hermes), deve extrair do `cmd_hint`
+	is_doc_empty, is_tee_empty := is_passthrough_read_tool("", `read_file {"path":"resume.md"}`, "/tmp/ce-tee")
+	testing.expect(t, is_doc_empty && !is_tee_empty, "read_file com m.name vazio deve ser detectado via cmd_hint")
+
+	is_doc_sv, is_tee_sv := is_passthrough_read_tool("", `skill_view {"name":"resume-engineering"}`, "/tmp/ce-tee")
+	testing.expect(t, is_doc_sv && !is_tee_sv, "skill_view com m.name vazio deve ser detectado via cmd_hint")
+
 	// Execução normal de terminal continua recebendo compressão RTK completa
 	is_doc4, is_tee4 := is_passthrough_read_tool("terminal", `terminal {"cmd":"cargo test"}`, "/tmp/ce-tee")
 	testing.expect(t, !is_doc4 && !is_tee4, "terminal normal deve passar pelo compressor RTK")
