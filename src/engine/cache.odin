@@ -285,3 +285,138 @@ push_message_cached :: proc(
 	append(&ctx.term_stats, ts)
 	return cache_hit
 }
+
+// ============================================================================
+// Fase 12 — Cache de Filtragem/Truncamento de Saídas de Ferramentas
+// (`Tool_Filter_Cache`): evita re-executar `count_tokens`, `filter_tool_output`
+// e `truncate_tool_output` em outputs de `role: "tool"` repetidos entre turnos
+// de loops ReAct, garantindo determinismo byte-a-byte para KV Prompt Caching.
+// ============================================================================
+
+Tool_Filter_Entry :: struct {
+	occupied:        bool,
+	h1:              u64,
+	h2:              u64,
+	byte_len:        u32,
+	max_tool_tokens: int,
+	raw_tokens:      u32,
+	filtered:        string,
+	was_filtered:    bool,
+	was_truncated:   bool,
+}
+
+Tool_Filter_Cache :: struct {
+	mu:        sync.Mutex,
+	entries:   []Tool_Filter_Entry,
+	mask:      u64,
+	allocator: mem.Allocator,
+	hits:      u64,
+	misses:    u64,
+	evictions: u64,
+}
+
+tool_filter_cache_init :: proc(capacity := 512, allocator := context.allocator) -> Tool_Filter_Cache {
+	cap_pow2 := next_pow2_int(capacity)
+	return Tool_Filter_Cache{
+		entries   = make([]Tool_Filter_Entry, cap_pow2, allocator),
+		mask      = u64(cap_pow2 - 1),
+		allocator = allocator,
+	}
+}
+
+tool_filter_cache_destroy :: proc(c: ^Tool_Filter_Cache) {
+	if c == nil || len(c.entries) == 0 {
+		return
+	}
+	for &e in c.entries {
+		if e.occupied && len(e.filtered) > 0 {
+			delete(e.filtered, c.allocator)
+		}
+		e = {}
+	}
+	delete(c.entries, c.allocator)
+	c^ = {}
+}
+
+@(private)
+tool_filter_fingerprint :: proc(raw_content, cmd_hint: string, max_tool_tokens: int) -> (h1, h2: u64) {
+	h1, h2 = fingerprint_128(raw_content)
+	if len(cmd_hint) > 0 {
+		ch1, ch2 := fingerprint_128(cmd_hint)
+		h1 ~= ch1 * 0x9E3779B97F4A7C15
+		h2 ~= ch2 * 0xbf58476d1ce4e5b9
+	}
+	h1 ~= u64(max_tool_tokens) * 0x94d049bb133111eb
+	return h1, h2
+}
+
+tool_filter_cache_lookup :: proc(
+	c: ^Tool_Filter_Cache,
+	raw_content, cmd_hint: string,
+	max_tool_tokens: int,
+	arena_alloc: mem.Allocator,
+) -> (raw_tokens: u32, filtered: string, was_filtered, was_truncated, hit: bool) {
+	if c == nil || len(c.entries) == 0 {
+		return 0, "", false, false, false
+	}
+	h1, h2 := tool_filter_fingerprint(raw_content, cmd_hint, max_tool_tokens)
+	blen := u32(len(raw_content))
+
+	sync.mutex_guard(&c.mu)
+	slot := &c.entries[h1 & c.mask]
+	if slot.occupied && slot.h1 == h1 && slot.h2 == h2 && slot.byte_len == blen && slot.max_tool_tokens == max_tool_tokens {
+		c.hits += 1
+		cloned := strings.clone(slot.filtered, arena_alloc)
+		return slot.raw_tokens, cloned, slot.was_filtered, slot.was_truncated, true
+	}
+	c.misses += 1
+	return 0, "", false, false, false
+}
+
+tool_filter_cache_store :: proc(
+	c: ^Tool_Filter_Cache,
+	raw_content, cmd_hint: string,
+	max_tool_tokens: int,
+	raw_tokens: u32,
+	filtered: string,
+	was_filtered, was_truncated: bool,
+) {
+	if c == nil || len(c.entries) == 0 {
+		return
+	}
+	h1, h2 := tool_filter_fingerprint(raw_content, cmd_hint, max_tool_tokens)
+	blen := u32(len(raw_content))
+
+	sync.mutex_guard(&c.mu)
+	slot := &c.entries[h1 & c.mask]
+	if slot.occupied {
+		if slot.h1 == h1 && slot.h2 == h2 && slot.byte_len == blen && slot.max_tool_tokens == max_tool_tokens {
+			return
+		}
+		c.evictions += 1
+		if len(slot.filtered) > 0 {
+			delete(slot.filtered, c.allocator)
+		}
+		slot^ = {}
+	}
+
+	slot^ = Tool_Filter_Entry{
+		occupied        = true,
+		h1              = h1,
+		h2              = h2,
+		byte_len        = blen,
+		max_tool_tokens = max_tool_tokens,
+		raw_tokens      = raw_tokens,
+		filtered        = strings.clone(filtered, c.allocator),
+		was_filtered    = was_filtered,
+		was_truncated   = was_truncated,
+	}
+}
+
+tool_filter_cache_stats :: proc(c: ^Tool_Filter_Cache) -> (hits, misses, evictions: u64) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	sync.mutex_guard(&c.mu)
+	return c.hits, c.misses, c.evictions
+}

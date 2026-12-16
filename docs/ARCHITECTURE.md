@@ -9,7 +9,7 @@ Para os próximos ciclos planejados, veja o [ROADMAP.md](ROADMAP.md).
 
 ---
 
-## Status de Implementação (Fases 1–11)
+## Status de Implementação (Fases 1–12)
 
 | Fase | Descrição | Status |
 |---|---|---|
@@ -24,6 +24,7 @@ Para os próximos ciclos planejados, veja o [ROADMAP.md](ROADMAP.md).
 | 9 | Cache incremental de tokenização (`Message_Cache`), wrapper `run` & auditoria `discover` | ✅ |
 | 10 | Proxy multi-thread concorrente, `/v1/models`, regras declarativas (`rules.odin`) & integrações Hermes / pi.dev / OpenClaw | ✅ |
 | 11 | Retrabalho de performance do Tokenizer SoA + histograma L1 + extrator lexical online (`< 20 µs` em 2 KB) | ✅ |
+| 12 | Prompt Caching estável (`Prefix_Cache` c/ checkpoints em lote), `Tool_Filter_Cache`, eval 12 tarefas & FinOps KV Cache | ✅ |
 
 ---
 
@@ -90,6 +91,12 @@ Para os próximos ciclos planejados, veja o [ROADMAP.md](ROADMAP.md).
 - **Trie SoA** (`tokenizer.odin`) — `edge_bytes: []u8` (1 byte/aresta) + `edge_children: []u32`, `root_token: [256]i32` em L1, `ROOT2_LEAF_FLAG` empacotado em `root2_next`, scan linear para `<= 16` arestas com single-load de `Trie_Node` e pré-alocação direta no `encode`.
 - **Histograma L1 & Extrator Lexical Online** (`relevance.odin`) — `build_sorted_histogram_u32` (tabela hash L1 na pilha para `n <= 1024` + insertion sort `<= 48` únicos + radix sort adaptativo 2–3 passes para `cl100k_base`) e `extract_lexical_hashes_into` (FNV-1a + stem 6B em registradores escrevendo direto em pilha até 3 KB).
 
+### Fase 12 — Prompt Caching Estável, `Tool_Filter_Cache` & Avaliação de Retenção
+- **Framing de Prefixo Imutável (`Prefix_Cache`)** (`src/engine/prefix_cache.odin`, `server.odin`) —
+  mantém mensagens nativas byte-a-byte idênticas abaixo do orçamento (~100% KV cache hit) e, ao estourar o budget, compacta o histórico antigo em **lote com histerese** (`-compact-ratio 0.60`) num bloco TOON congelado (`[Context Engine Checkpoint]`) reutilizado byte-a-byte nos turnos seguintes. Expõe `X-Prefix-Stable-Tokens`, `X-Prefix-Stable-Percent`, `X-Prefix-Checkpoint` e métricas em `GET /stats` / `gain`.
+- **`Tool_Filter_Cache`** (`src/engine/cache.odin`) — cache limitado thread-safe para `(raw_tokens, filtered_content)` de mensagens `role: "tool"`, eliminando re-filtragem entre turnos ReAct e garantindo determinismo byte-a-byte do prefixo.
+- **Avaliação de Retenção × Corte & Simulador FinOps KV Cache** (`src/engine/eval.odin`, `bench/bench.odin`) — suíte determinística de 12 tarefas de engenharia + comparativo de custo efetivo com KV Prompt Caching ligado (Anthropic 0,1× read / 1,25× write e OpenAI 0,5× read).
+
 ---
 
 ## Decisão TOON vs. TRON (medida no payload real)
@@ -133,8 +140,26 @@ Medido em x86_64 (CachyOS, Odin `dev-2026-10`, `-o:speed`), 1000 iterações, ci
 
 | Métrica | Medido |
 |---|---|
-| Log de teste 18 KB (ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~79 µs** / **p99 ~87 µs** |
-| Filtro de código (`src/engine/server.odin`, 24 KB) | **7.004 → 1.339 tokens (−80,9%)**, **25.084 → 5.301 B**, **p50 ~106 µs** |
+| Log de teste 18 KB (ANSI + compiling + 250 passing + 40 warns + 1 falha) | **7.319 → 77 tokens (−98,9%)**, **18.542 → 266 B**, **p50 ~77 µs** / **p99 ~85 µs** |
+| Filtro de código (`src/engine/server.odin`, 27 KB) | **7.781 → 1.451 tokens (−81,4%)**, **27.871 → 5.716 B**, **p50 ~113 µs** |
+
+### Avaliação de Retenção × Corte de Tokens & FinOps com KV Prompt Caching (Fase 12)
+
+**1. Suíte determinística de 12 tarefas (BPE `cl100k_base`):**
+- **Taxa de retenção do sinal crítico:** **12/12 tarefas (100,0%)** (`cargo test`, `pytest`, `git diff`, `git status`, `terraform plan`, `kubectl OOMKilled`, `clippy`, assinaturas de código, truncamento inteligente com `FATAL` intermediário, NIaH T1, NIaH T2 PT↔EN e checkpoint ReAct sem órfãos).
+- **Redução agregada de tokens:** **18.039 → 1.651 tokens (−90,8%)**.
+
+**2. Comparativo FinOps com KV Prompt Caching LIGADO (30 turnos ReAct, `budget = 4096`):**
+*(Anthropic: $3,00/M base, 1,25× cache write, 0,10× cache read | OpenAI: $2,50/M base, 0,50× cache read)*
+
+| Estratégia | Tokens Enviados | KV Read % | Pico/Turno | Anthropic ($) | OpenAI ($) |
+|---|---:|---:|---:|---:|---:|
+| 1. Sem Proxy (Raw + KV Cache ON) | 447.255 | 93,6% | 28.843 | $0,2337 (base) | $0,5951 |
+| 2. Proxy Clássico (TOON reescrito todo turno) | 87.187 | **0,0%** | 4.502 | $0,2616 (**+11,9%**) | $0,2180 |
+| 3. Hook/CLI Filter + KV Cache ON | 85.020 | 93,6% | 5.473 | **$0,0444 (−81,0%)** | $0,1131 |
+| **4. Fase 12 Cache-Friendly + Filter** | **72.292** | **89,1%** | **4.017** | **$0,0489 (−79,1%)** | **$0,1002 (−83,2%)** |
+
+Leitura chave: reescrever o prefixo em TOON a cada turno (linha 2) quebra o KV cache (0% read) e pode custar **+11,9% mais caro** que o raw com cache na Anthropic. O modo **Cache-Friendly da Fase 12** (linha 4) recupera **89,1% de KV cache read**, derruba o custo na Anthropic em **−79,1%** (5,3× mais barato que o proxy clássico) e mantém o pico por turno estritamente dentro do budget (`4.017 ≤ 4096` vs. `28.843` raw).
 
 ---
 

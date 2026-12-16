@@ -77,7 +77,9 @@ curl -N http://localhost:8080/v1/chat/completions \
 - `GET /stats` — telemetria acumulada em JSON (economia por estágio, latência média e hits de cache)
 - `GET /health` — health check
 
-Cada resposta inclui headers de telemetria: `X-Tokens-Original`, `X-Tokens-Filtered`, `X-Tokens-Pruned`, `X-Tokens-TOON`, `X-Tokens-Saved`, `X-Tokens-Saved-Percent`, `X-Context-Cache-Hits` e `X-Context-Engine-Us`.
+Cada resposta inclui headers de telemetria: `X-Tokens-Original`, `X-Tokens-Filtered`, `X-Tokens-Pruned`, `X-Tokens-TOON`, `X-Tokens-Saved`, `X-Tokens-Saved-Percent`, `X-Context-Cache-Hits`, `X-Prefix-Stable-Tokens`, `X-Prefix-Stable-Percent`, `X-Prefix-Checkpoint` e `X-Context-Engine-Us`.
+
+> **KV Prompt Caching (Anthropic / OpenAI / DeepSeek / MiniMax):** no modo `agent` (ou com `-cache-friendly`), o proxy preserva o prefixo **byte-a-byte imutável** entre turnos (compactando o histórico antigo em *checkpoints* em lote com histerese de 60% somente quando o orçamento estoura), mantendo **~89%–94% de KV cache read** (0,1× na Anthropic) somado à compressão de tools. Use `-no-cache-friendly` se quiser forçar TOON por turno em modelos locais sem prompt caching.
 
 ---
 
@@ -174,7 +176,8 @@ Comandos no REPL: `/context` (mostra payload TOON), `/stats`, `/clear`, `/exit`.
 | `-api-key` | `OPENAI_API_KEY` | — | Bearer token encaminhado ao upstream (se ausente no request) |
 | `-budget` | `CONTEXT_BUDGET` | `4096` | Orçamento máximo de tokens (sobrescrevível por header `X-Context-Budget`) |
 | `-model` | `DEFAULT_MODEL` | `llama3` | Modelo padrão e anunciado em `GET /v1/models` |
-| `-mode` | `CE_MODE` / `MODE` | `chat` | `chat` ou `agent` (ativa poda atômica, `tool-filter`, decay `0.35`, max tool `1024`) |
+| `-mode` | `CE_MODE` / `MODE` | `chat` | `chat` ou `agent` (ativa poda atômica, `tool-filter`, `cache-friendly`, decay `0.35`, max tool `1024`) |
+| `-cache-friendly` | `CE_CACHE_FRIENDLY=1` | `on` (agent) | Preserva prefixo imutável p/ KV Prompt Caching c/ checkpoints em lote (`-compact-ratio 0.60`, `-no-cache-friendly` desabilita) |
 | `-max-tool-tokens` | `MAX_TOOL_OUTPUT_TOKENS` | `1024` (agent) | Limite máximo de tokens por saída `role: "tool"` |
 | `-cache-size` | `CE_CACHE_SIZE` | `2048` | Slots do cache incremental (`-no-cache` desabilita) |
 | `-tee-dir` | `CE_TEE_DIR` | — | Diretório para salvar outputs brutos comprimidos (*lazy-load*) |
@@ -188,8 +191,8 @@ Rode `./context-engine help` para ver todas as opções disponíveis.
 
 ## Documentação
 
-- **[Arquitetura, Progresso (Fases 1–11) & Benchmarks](docs/ARCHITECTURE.md)** — detalhamento interno DOD, decisão TOON vs. TRON, evolução do tokenizador e baselines medidos.
-- **[Roadmap (Fases 12–15)](docs/ROADMAP.md)** — próximos ciclos planejados (Prompt Caching estável, roteamento de `tools: [...]`, API Anthropic `/v1/messages`, releases).
+- **[Arquitetura, Progresso (Fases 1–12) & Benchmarks](docs/ARCHITECTURE.md)** — detalhamento interno DOD, decisão TOON vs. TRON, benchmark FinOps com KV Prompt Caching, avaliação de retenção (12/12 tarefas) e baselines medidos.
+- **[Roadmap (Fases 13–15)](docs/ROADMAP.md)** — próximos ciclos planejados (roteamento de `tools: [...]`, API Anthropic `/v1/messages`, releases).
 - **[Guia de Contribuição](CONTRIBUTING.md)** — como rodar os testes, benchmarks, regras DOD e fluxo de PRs.
 - **[Reporte Técnico — Hermes Agent × MiniMax-M3](docs/REPORTE_TECNICO_HERMES_MINIMAX.md)** — ensaios de produção e análise de impacto financeiro (FinOps).
 - **[Benchmark de Retenção em Contexto Ultra-Longo (NIaH)](docs/BENCHMARK_LONG_CONTEXT_RETENTION.md)** — auditoria *Needle in a Haystack* em 96,6k tokens.

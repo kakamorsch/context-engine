@@ -69,9 +69,13 @@ Server_Config :: struct {
 	tee_dir:                string,           // se != "", salva outputs brutos comprimidos em disco
 	telemetry:              ^Telemetry_Store, // opcional: métricas acumuladas + persistência TSV
 	cache:                  ^Message_Cache,   // opcional: cache incremental de BPE + Term_Stats (Fase 9)
-	default_model:          string,           // anunciado em GET /v1/models (Hermes/Pi/OpenClaw)
-	concurrent:             bool,             // atende conexões em threads paralelas (Fase 10)
-	rules:                  ^Rule_Set,        // opcional: regras customizáveis externas (Fase 10)
+	default_model:          string,             // anunciado em GET /v1/models (Hermes/Pi/OpenClaw)
+	concurrent:             bool,               // atende conexões em threads paralelas (Fase 10)
+	rules:                  ^Rule_Set,          // opcional: regras customizáveis externas (Fase 10)
+	tool_filter_cache:      ^Tool_Filter_Cache, // opcional: cache de filtragem de tools (Fase 12)
+	prefix_cache:           ^Prefix_Cache,      // opcional: checkpoints imutáveis para KV Prompt Caching (Fase 12)
+	cache_friendly:         bool,               // ativa framing de prefixo estável (Fase 12)
+	compact_ratio:          f32,                // alvo de histerese na compactação em lote (default: 0.60)
 }
 
 // Faz parse da linha de requisição e headers HTTP/1.1 a partir de `header` (até \r\n\r\n).
@@ -398,7 +402,7 @@ server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
 
 	// GET /health ou GET /
 	if req.head.method == .GET && (req.head.path == "/health" || req.head.path == "/") {
-		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.4"}`)
+		http_write_response(socket, 200, "OK", "application/json", `{"status":"ok","engine":"context-engine","version":"1.5"}`)
 		return
 	}
 
@@ -414,10 +418,10 @@ server_handle_connection :: proc(socket: net.TCP_Socket, cfg: ^Server_Config) {
 		return
 	}
 
-	// GET /stats — telemetria acumulada do daemon (incluindo cache incremental)
+	// GET /stats — telemetria acumulada do daemon (incluindo caches e estabilidade de prefixo)
 	if req.head.method == .GET && req.head.path == "/stats" {
 		summary := telemetry_snapshot(cfg.telemetry)
-		stats_json := telemetry_summary_json(summary, alloc, cfg.cache)
+		stats_json := telemetry_summary_json(summary, alloc, cfg.cache, cfg.tool_filter_cache, cfg.prefix_cache)
 		http_write_response(socket, 200, "OK", "application/json", stats_json)
 		return
 	}
@@ -548,37 +552,65 @@ server_handle_chat_completions :: proc(
 		is_tool_msg := (m.role == "tool")
 
 		if is_tool_msg && (tool_filter_active || max_tool_tokens > 0) {
-			raw_tool_tokens = count_tokens(cfg.tokenizer, raw_content)
+			cmd_hint := m.name
+			if h, ok := call_hints[m.tool_call_id]; ok && len(h) > 0 {
+				cmd_hint = h
+			}
+
 			was_filtered := false
-
-			if tool_filter_active && len(content) > 0 {
-				cmd_hint := m.name
-				if h, ok := call_hints[m.tool_call_id]; ok && len(h) > 0 {
-					cmd_hint = h
-				}
-				fopts := filter_options_default(cmd_hint)
-				fopts.rules = cfg.rules
-				fres := filter_tool_output(content, fopts, alloc)
-				if fres.was_modified {
-					content = fres.content
-					was_filtered = true
-				}
-			}
-
 			was_truncated := false
-			if max_tool_tokens > 0 {
-				before_trunc := content
-				content = truncate_tool_output(content, max_tool_tokens, cfg.tokenizer, alloc)
-				if len(content) != len(before_trunc) {
-					was_truncated = true
-				}
+			tf_hit := false
+
+			if cfg.tool_filter_cache != nil && len(raw_content) > 0 {
+				raw_tool_tokens, content, was_filtered, was_truncated, tf_hit = tool_filter_cache_lookup(
+					cfg.tool_filter_cache,
+					raw_content,
+					cmd_hint,
+					max_tool_tokens,
+					alloc,
+				)
 			}
 
-			// Tee recovery: salva output bruto em disco quando houve redução relevante
-			if len(cfg.tee_dir) > 0 && (was_truncated || (was_filtered && len(content) * 5 <= len(raw_content) * 4)) {
-				label := (len(m.name) > 0) ? m.name : m.tool_call_id
-				if tee_path, tok_ok := tee_save_raw(cfg.tee_dir, label, raw_content, alloc); tok_ok {
-					content = tee_append_pointer(content, tee_path, raw_tool_tokens, alloc)
+			if !tf_hit {
+				raw_tool_tokens = count_tokens(cfg.tokenizer, raw_content)
+
+				if tool_filter_active && len(content) > 0 {
+					fopts := filter_options_default(cmd_hint)
+					fopts.rules = cfg.rules
+					fres := filter_tool_output(content, fopts, alloc)
+					if fres.was_modified {
+						content = fres.content
+						was_filtered = true
+					}
+				}
+
+				if max_tool_tokens > 0 {
+					before_trunc := content
+					content = truncate_tool_output(content, max_tool_tokens, cfg.tokenizer, alloc)
+					if len(content) != len(before_trunc) {
+						was_truncated = true
+					}
+				}
+
+				// Tee recovery: salva output bruto em disco quando houve redução relevante
+				if len(cfg.tee_dir) > 0 && (was_truncated || (was_filtered && len(content) * 5 <= len(raw_content) * 4)) {
+					label := (len(m.name) > 0) ? m.name : m.tool_call_id
+					if tee_path, tok_ok := tee_save_raw(cfg.tee_dir, label, raw_content, alloc); tok_ok {
+						content = tee_append_pointer(content, tee_path, raw_tool_tokens, alloc)
+					}
+				}
+
+				if cfg.tool_filter_cache != nil && len(raw_content) > 0 {
+					tool_filter_cache_store(
+						cfg.tool_filter_cache,
+						raw_content,
+						cmd_hint,
+						max_tool_tokens,
+						raw_tool_tokens,
+						content,
+						was_filtered,
+						was_truncated,
+					)
 				}
 			}
 		}
@@ -598,28 +630,54 @@ server_handle_chat_completions :: proc(
 		tokens_filtered = tokens_original - tokens_after_filter
 	}
 
-	// 3. Relevância BM25 (BPE + Lexical Normalizado + Entity Salience) + Janela com Âncoras e Poda Atômica
-	pruned := 0
-	if len(ctx.messages) > 1 {
-		entity_boost: f32 = is_agent_mode ? 0.15 : 0.05
-		rank_messages(&ctx, len(ctx.messages) - 1, alloc, tool_lambda = tool_lambda, entity_boost = entity_boost)
-		pruned = window_enforce(&ctx, budget, alloc, atomic_tool_pairing = atomic_pairing)
-	}
-	tokens_after_prune := total_tokens(&ctx)
+	// 3 & 4. Pipeline de seleção + serialização:
+	//   - Modo cache-friendly (Fase 12): preserva prefixo imutável byte-a-byte
+	//     para KV Prompt Caching dos provedores upstream (0,1x read) + checkpoints
+	//     TOON em lote com histerese quando o orçamento estoura.
+	//   - Modo clássico: BM25 + poda por turno + serialização TOON integral/híbrida.
+	tools_raw := extract_json_field_raw(string(req.body), "tools")
+	entity_boost: f32 = is_agent_mode ? 0.15 : 0.05
+
+	tokens_after_prune: u32 = tokens_after_filter
 	tokens_pruned: u32 = 0
-	if tokens_after_filter > tokens_after_prune {
-		tokens_pruned = tokens_after_filter - tokens_after_prune
+	tokens_toon: u32 = 0
+	toon_payload := ""
+	cf_res: Cache_Friendly_Result
+
+	if cfg.cache_friendly {
+		compact_ratio := (cfg.compact_ratio > 0) ? cfg.compact_ratio : DEFAULT_COMPACT_RATIO
+		cf_res = build_cache_friendly_messages(
+			&ctx,
+			cfg.tokenizer,
+			cfg.prefix_cache,
+			budget,
+			alloc,
+			is_agent_mode = is_agent_mode,
+			tool_lambda = tool_lambda,
+			atomic_pairing = atomic_pairing,
+			entity_boost = entity_boost,
+			compact_ratio = compact_ratio,
+		)
+		tokens_pruned = cf_res.tokens_pruned
+		tokens_after_prune = (tokens_after_filter > tokens_pruned) ? (tokens_after_filter - tokens_pruned) : cf_res.tokens_sent
+		tokens_toon = cf_res.tokens_sent
+	} else {
+		if len(ctx.messages) > 1 {
+			rank_messages(&ctx, len(ctx.messages) - 1, alloc, tool_lambda = tool_lambda, entity_boost = entity_boost)
+			_ = window_enforce(&ctx, budget, alloc, atomic_tool_pairing = atomic_pairing)
+		}
+		tokens_after_prune = total_tokens(&ctx)
+		if tokens_after_filter > tokens_after_prune {
+			tokens_pruned = tokens_after_filter - tokens_after_prune
+		}
+		if is_agent_mode {
+			toon_payload = serialize_toon_agent(&ctx, alloc)
+		} else {
+			toon_payload = serialize_toon(&ctx, alloc)
+		}
+		tokens_toon = count_tokens(cfg.tokenizer, toon_payload)
 	}
 
-	// 4. Compactador TOON
-	tools_raw := extract_json_field_raw(string(req.body), "tools")
-	toon_payload: string
-	if is_agent_mode {
-		toon_payload = serialize_toon_agent(&ctx, alloc)
-	} else {
-		toon_payload = serialize_toon(&ctx, alloc)
-	}
-	tokens_toon := count_tokens(cfg.tokenizer, toon_payload)
 	tokens_saved := int(tokens_original) - int(tokens_toon)
 	if tokens_saved < 0 {
 		tokens_saved = 0
@@ -630,19 +688,20 @@ server_handle_chat_completions :: proc(
 	// Persiste telemetria se configurada
 	if cfg.telemetry != nil {
 		telemetry_record_event(cfg.telemetry, Telemetry_Record{
-			timestamp_unix      = time.to_unix_seconds(time.now()),
-			mode                = is_agent_mode ? "agent" : "proxy",
-			label               = chat_req.model,
-			tokens_original     = u64(tokens_original),
-			tokens_after_filter = u64(tokens_after_filter),
-			tokens_after_prune  = u64(tokens_after_prune),
-			tokens_final        = u64(tokens_toon),
-			elapsed_us          = elapsed_us,
+			timestamp_unix       = time.to_unix_seconds(time.now()),
+			mode                 = is_agent_mode ? "agent" : "proxy",
+			label                = chat_req.model,
+			tokens_original      = u64(tokens_original),
+			tokens_after_filter  = u64(tokens_after_filter),
+			tokens_after_prune   = u64(tokens_after_prune),
+			tokens_final         = u64(tokens_toon),
+			elapsed_us           = elapsed_us,
+			prefix_stable_tokens = u64(cf_res.prefix_stable_tokens),
 		}, alloc)
 	}
 
 	// 5. Telemetria nos headers (alocados na arena da requisição)
-	telemetry := make([dynamic]string, 0, 8, alloc)
+	telemetry := make([dynamic]string, 0, 11, alloc)
 	append(&telemetry, fmt.aprintf("X-Tokens-Original: %d", tokens_original, allocator = alloc))
 	append(&telemetry, fmt.aprintf("X-Tokens-Filtered: %d", tokens_filtered, allocator = alloc))
 	append(&telemetry, fmt.aprintf("X-Tokens-Pruned: %d", tokens_pruned, allocator = alloc))
@@ -656,15 +715,34 @@ server_handle_chat_completions :: proc(
 	if cfg.cache != nil {
 		append(&telemetry, fmt.aprintf("X-Context-Cache-Hits: %d/%d", cache_hits, len(chat_req.messages), allocator = alloc))
 	}
+	if cfg.cache_friendly {
+		append(&telemetry, fmt.aprintf("X-Prefix-Stable-Tokens: %d", cf_res.prefix_stable_tokens, allocator = alloc))
+		spct: f32 = (tokens_toon > 0) ? (f32(cf_res.prefix_stable_tokens) / f32(tokens_toon) * 100.0) : 0.0
+		append(&telemetry, fmt.aprintf("X-Prefix-Stable-Percent: %.1f%%", spct, allocator = alloc))
+		cp_state := "none"
+		if cf_res.checkpoint_reused {
+			cp_state = "reused"
+		} else if cf_res.checkpoint_created {
+			cp_state = "created"
+		}
+		append(&telemetry, fmt.aprintf("X-Prefix-Checkpoint: %s", cp_state, allocator = alloc))
+	}
 
-	// 6. Upstream payload com suporte a histórico TOON + cauda nativa segura em modo agent
+	// 6. Upstream payload
 	upstream_b := strings.builder_make(alloc)
 	strings.write_string(&upstream_b, `{"model":`)
 	write_escaped(&upstream_b, chat_req.model, true)
 	strings.write_string(&upstream_b, `,"stream":true,"messages":[`)
 
-	if is_agent_mode && len(tools_raw) > 0 && len(ctx.messages) > 2 {
-		// Modo agêntico híbrido: encontra fronteira segura para não gerar
+	if cfg.cache_friendly {
+		for idx in 0 ..< len(cf_res.out_messages) {
+			if idx > 0 {
+				strings.write_byte(&upstream_b, ',')
+			}
+			write_native_message_json(&upstream_b, &cf_res.out_messages[idx])
+		}
+	} else if is_agent_mode && len(tools_raw) > 0 && len(ctx.messages) > 2 {
+		// Modo agêntico híbrido clássico: encontra fronteira segura para não gerar
 		// role:"tool" órfão na cauda nativa.
 		history_count := len(ctx.messages) - 2
 		for history_count > 0 && ctx.messages[history_count].role == "tool" {

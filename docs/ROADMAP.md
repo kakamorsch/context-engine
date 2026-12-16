@@ -11,27 +11,12 @@ ecossistema**.
 
 ---
 
-## Fase 12 — Prompt Caching Estável & Cache de Tool-Filter no Proxy
+## Fase 12 — Prompt Caching Estável & Cache de Tool-Filter no Proxy — ✅ Concluída
 
-**Objetivo:** combinar a poda do Context Engine com o *KV Prompt Caching* dos
-provedores upstream (OpenAI, Anthropic, DeepSeek, MiniMax), evitando invalidação
-de prefixo entre turnos consecutivos e eliminando reprocessamento de outputs
-gigantes de ferramentas.
-
-- **Prefixo Imutável (Cache-Friendly Framing)** (`serialize.odin`, `server.odin`):
-  - Separar o payload enviado ao upstream em duas zonas:
-    1. **Prefixo estável** (`system` + bloco de fatos/turnos consolidados imutável até atingir threshold de compactação em lote, com `cache_control` opcional);
-    2. **Zona móvel** (turnos recentes + query ativa).
-  - Evita que a poda incremental invalide o KV cache a cada turno, destravando
-    descontos adicionais de **50%–90%** nos tokens de entrada cacheados no provedor.
-- **Cache de Filtragem de Tools (`Tool_Filter_Cache`)** (`cache.odin`, `server.odin`):
-  - Estender `Message_Cache` (ou tabela irmã limitada) para memorizar
-    `(raw_token_count, filtered_content)` de mensagens `role: "tool"`,
-    eliminando re-execuções de `count_tokens`, `filter_tool_output` e
-    `truncate_tool_output` quando o mesmo dump de ferramenta volta em turnos
-    seguintes de loops ReAct.
-- **Métrica de Estabilidade de Prefixo**:
-  - Novo header `X-Prefix-Stable-Tokens` e indicador em `GET /stats` + `gain`.
+Implementada em `src/engine/prefix_cache.odin`, `src/engine/cache.odin`, `src/engine/eval.odin` e `src/engine/server.odin`:
+- Prefixo imutável (`-cache-friendly`, ativo por padrão em `-mode agent`) com checkpoints TOON em lote (`-compact-ratio 0.60`), headers `X-Prefix-Stable-Tokens` / `X-Prefix-Stable-Percent` / `X-Prefix-Checkpoint` e métricas em `GET /stats` / `gain`.
+- `Tool_Filter_Cache` limitado e thread-safe evitando re-filtragem de tools entre turnos ReAct.
+- Suíte de avaliação de retenção de 12 tarefas (**12/12 = 100% recall** com **−90,8% de tokens**) e simulador FinOps comparativo com KV Prompt Caching ligado (Anthropic 0,1× read / 1,25× write e OpenAI 0,5× read — recuperando **89,1% KV Read** e reduzindo custo em **−79,1% na Anthropic** e **−83,2% na OpenAI** com janela limitada a 4096 tokens).
 
 ---
 
@@ -96,7 +81,7 @@ somando a poda BM25 + TOON + `Message_Cache` ao hook CLI `PreToolUse`.
 
 | Prioridade | Fase | Impacto em Custo / Tokens | Complexidade |
 |---|---|---|---:|
-| **1 (próxima)** | Fase 12 — Prompt Caching Estável + Cache de Tool-Filter | Muito Alto (soma KV cache do upstream à poda local) | Média |
-| **2** | Fase 13 — Compressão & Roteamento de `tools: [...]` | Muito Alto em agentes com muitas tools (Hermes/OpenClaw) | Média |
-| **3** | Fase 14 — Proxy nativo Anthropic `/v1/messages` | Alto (abre proxy completo para Claude Code) | Média-Alta |
-| **4** | Fase 15 — Releases multi-arch, `#load` vocab & Prometheus | Alto para adoção externa e produção B2B | Baixa-Média |
+| **✅ Concluída** | Fase 12 — Prompt Caching Estável + Cache de Tool-Filter + Eval 12 tarefas | Validado (−79% Anthropic / −83% OpenAI com KV cache ON) | Concluída |
+| **1 (próxima)** | Fase 13 — Compressão & Roteamento de `tools: [...]` | Muito Alto em agentes com muitas tools (Hermes/OpenClaw) | Média |
+| **2** | Fase 14 — Proxy nativo Anthropic `/v1/messages` | Alto (abre proxy completo para Claude Code) | Média-Alta |
+| **3** | Fase 15 — Releases multi-arch, `#load` vocab & Prometheus | Alto para adoção externa e produção B2B | Baixa-Média |

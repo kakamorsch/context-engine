@@ -14,25 +14,27 @@ import "core:sync"
 // ============================================================================
 
 Telemetry_Record :: struct {
-	timestamp_unix:      i64,
-	mode:                string, // "proxy", "agent", "filter", "chat"
-	label:               string, // nome do modelo ou comando
-	tokens_original:     u64,
-	tokens_after_filter: u64,
-	tokens_after_prune:  u64,
-	tokens_final:        u64,
-	elapsed_us:          u64,
+	timestamp_unix:       i64,
+	mode:                 string, // "proxy", "agent", "filter", "chat"
+	label:                string, // nome do modelo ou comando
+	tokens_original:      u64,
+	tokens_after_filter:  u64,
+	tokens_after_prune:   u64,
+	tokens_final:         u64,
+	elapsed_us:           u64,
+	prefix_stable_tokens: u64, // Fase 12: tokens iniciais idênticos ao turno anterior (KV cache hit)
 }
 
 Telemetry_Summary :: struct {
-	total_requests:      u64,
-	tokens_original:     u64,
-	tokens_saved_filter: u64,
-	tokens_saved_prune:  u64,
-	tokens_saved_toon:   u64,
-	tokens_final:        u64,
-	tokens_saved_total:  u64,
-	total_elapsed_us:    u64,
+	total_requests:       u64,
+	tokens_original:      u64,
+	tokens_saved_filter:  u64,
+	tokens_saved_prune:   u64,
+	tokens_saved_toon:    u64,
+	tokens_final:         u64,
+	tokens_saved_total:   u64,
+	total_elapsed_us:     u64,
+	prefix_stable_tokens: u64,
 }
 
 Telemetry_Store :: struct {
@@ -86,6 +88,7 @@ telemetry_accumulate_record :: proc(s: ^Telemetry_Summary, rec: Telemetry_Record
 	s.tokens_original += rec.tokens_original
 	s.tokens_final += rec.tokens_final
 	s.total_elapsed_us += rec.elapsed_us
+	s.prefix_stable_tokens += rec.prefix_stable_tokens
 
 	if rec.tokens_original > rec.tokens_after_filter {
 		s.tokens_saved_filter += rec.tokens_original - rec.tokens_after_filter
@@ -128,7 +131,7 @@ telemetry_record_event :: proc(store: ^Telemetry_Store, rec: Telemetry_Record, a
 	label_clean := sanitize_tsv_field(rec.label, allocator)
 
 	line := fmt.aprintf(
-		"%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n",
+		"%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\n",
 		rec.timestamp_unix,
 		mode_clean,
 		label_clean,
@@ -137,6 +140,7 @@ telemetry_record_event :: proc(store: ^Telemetry_Store, rec: Telemetry_Record, a
 		rec.tokens_after_prune,
 		rec.tokens_final,
 		rec.elapsed_us,
+		rec.prefix_stable_tokens,
 		allocator = allocator,
 	)
 	_, _ = os.write_string(f, line)
@@ -166,11 +170,11 @@ telemetry_load_records :: proc(metrics_path: string, allocator: mem.Allocator) -
 			continue
 		}
 
-		// 8 colunas separadas por '\t'
-		cols: [8]string
+		// 8 ou 9 colunas separadas por '\t' (9ª coluna opcional: prefix_stable_tokens)
+		cols: [9]string
 		col_idx := 0
 		cstart := 0
-		for j := 0; j <= len(line) && col_idx < 8; j += 1 {
+		for j := 0; j <= len(line) && col_idx < 9; j += 1 {
 			if j == len(line) || line[j] == '\t' {
 				cols[col_idx] = line[cstart:j]
 				col_idx += 1
@@ -190,16 +194,23 @@ telemetry_load_records :: proc(metrics_path: string, allocator: mem.Allocator) -
 		if !ts_ok || !orig_ok || !af_ok || !ap_ok || !fin_ok || !el_ok {
 			continue
 		}
+		pstab: u64 = 0
+		if col_idx >= 9 {
+			if ps, ps_ok := strconv.parse_u64(cols[8]); ps_ok {
+				pstab = ps
+			}
+		}
 
 		append(&records, Telemetry_Record{
-			timestamp_unix      = ts,
-			mode                = cols[1],
-			label               = cols[2],
-			tokens_original     = orig,
-			tokens_after_filter = af,
-			tokens_after_prune  = ap,
-			tokens_final        = fin,
-			elapsed_us          = el,
+			timestamp_unix       = ts,
+			mode                 = cols[1],
+			label                = cols[2],
+			tokens_original      = orig,
+			tokens_after_filter  = af,
+			tokens_after_prune   = ap,
+			tokens_final         = fin,
+			elapsed_us           = el,
+			prefix_stable_tokens = pstab,
 		})
 	}
 
@@ -228,8 +239,21 @@ telemetry_avg_elapsed_us :: proc(s: Telemetry_Summary) -> f64 {
 	return f64(s.total_elapsed_us) / f64(s.total_requests)
 }
 
+telemetry_prefix_stable_percent :: proc(s: Telemetry_Summary) -> f64 {
+	if s.tokens_final == 0 {
+		return 0.0
+	}
+	return f64(s.prefix_stable_tokens) / f64(s.tokens_final) * 100.0
+}
+
 // Serializa o resumo em JSON compacto para o endpoint GET /stats.
-telemetry_summary_json :: proc(s: Telemetry_Summary, allocator: mem.Allocator, cache: ^Message_Cache = nil) -> string {
+telemetry_summary_json :: proc(
+	s: Telemetry_Summary,
+	allocator: mem.Allocator,
+	cache: ^Message_Cache = nil,
+	tool_cache: ^Tool_Filter_Cache = nil,
+	prefix_cache: ^Prefix_Cache = nil,
+) -> string {
 	b := strings.builder_make(allocator)
 	strings.write_byte(&b, '{')
 	fmt.sbprintf(&b, `"requests":%d,`, s.total_requests)
@@ -240,10 +264,20 @@ telemetry_summary_json :: proc(s: Telemetry_Summary, allocator: mem.Allocator, c
 	fmt.sbprintf(&b, `"tokens_saved_prune":%d,`, s.tokens_saved_prune)
 	fmt.sbprintf(&b, `"tokens_saved_toon":%d,`, s.tokens_saved_toon)
 	fmt.sbprintf(&b, `"saved_percent":%.2f,`, telemetry_saved_percent(s))
+	fmt.sbprintf(&b, `"prefix_stable_tokens":%d,`, s.prefix_stable_tokens)
+	fmt.sbprintf(&b, `"prefix_stable_percent":%.2f,`, telemetry_prefix_stable_percent(s))
 	fmt.sbprintf(&b, `"avg_latency_us":%.1f`, telemetry_avg_elapsed_us(s))
 	if cache != nil {
 		hits, misses, evictions := message_cache_stats(cache)
 		fmt.sbprintf(&b, `,"cache_hits":%d,"cache_misses":%d,"cache_evictions":%d`, hits, misses, evictions)
+	}
+	if tool_cache != nil {
+		thits, tmisses, _ := tool_filter_cache_stats(tool_cache)
+		fmt.sbprintf(&b, `,"tool_filter_cache_hits":%d,"tool_filter_cache_misses":%d`, thits, tmisses)
+	}
+	if prefix_cache != nil {
+		reuses, creates := prefix_cache_stats(prefix_cache)
+		fmt.sbprintf(&b, `,"prefix_checkpoint_reuses":%d,"prefix_checkpoint_creates":%d`, reuses, creates)
 	}
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)

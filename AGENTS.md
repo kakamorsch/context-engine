@@ -107,6 +107,17 @@ seguindo Data-Oriented Design (DOD). Blueprint: documento de arquitetura v1.0
   - Resultados: pós-`[DONE]` (2KB) caiu de 36,9 µs → **p50 17,0 µs (< 20 µs ✅)**;
     ciclo típico (32KB) 0,73 ms → **p50 0,38 ms (86 MB/s)**; pesado cold 4,37 ms →
     **2,12 ms (96 MB/s)**. 78 testes passando.
+- **Fase 12 implementada**: Prompt Caching estável (`Prefix_Cache` em
+  `src/engine/prefix_cache.odin`), `Tool_Filter_Cache` (`src/engine/cache.odin`),
+  avaliação de retenção de 12 tarefas + simulador FinOps KV Cache (`src/engine/eval.odin`):
+  - Modo `-cache-friendly` (default ON em `-mode agent`, histerese `-compact-ratio 0.60`):
+    mantém prefixo byte-a-byte imutável abaixo do budget e usa checkpoints TOON
+    congelados em lote quando o budget estoura; headers `X-Prefix-Stable-Tokens`,
+    `X-Prefix-Stable-Percent`, `X-Prefix-Checkpoint` + métricas em `GET /stats` e `gain`.
+  - Eval de 12 tarefas: **12/12 (100% retenção de sinal crítico)** com **−90,8% tokens**.
+  - Simulador FinOps 30 turnos ReAct com KV Cache ON: Proxy Clássico 0% KV read
+    (+11,9% na Anthropic) vs. Fase 12 Cache-Friendly **89,1% KV read** (**−79,1% na
+    Anthropic**, **−83,2% na OpenAI**, pico ≤ 4096). 83 testes passando.
 
 ## Regras de código (DOD)
 

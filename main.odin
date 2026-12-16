@@ -40,11 +40,14 @@ Config :: struct {
 	// Flags específicas de `init`
 	init_target:            string, // "claude", "hermes", "pi", "pidotdev", "openclaw", "shell"
 	init_write:             bool,   // false = dry-run/preview; true = grava em ~/.local/share/...
-	// Flags específicas de `serve` cache incremental & concorrência (Fases 9–10)
+	// Flags específicas de `serve` cache incremental, concorrência & prompt caching (Fases 9–12)
 	cache_size:             int,
 	no_cache:               bool,
 	single_thread:          bool,
 	rules_file:             string, // arquivo de regras declarativas (Fase 10)
+	cache_friendly:         bool,   // prefixo estável p/ KV Prompt Caching (Fase 12)
+	no_cache_friendly:      bool,
+	compact_ratio:          f32,    // alvo de histerese na compactação em lote (default: 0.60)
 	// Flags específicas de `discover` (Fase 9)
 	discover_path:          string,
 	// Flags específicas de `run` (Fase 9)
@@ -89,6 +92,8 @@ parse_cli_args :: proc() -> Config {
 		init_target            = "claude",
 		cache_size             = parse_int_env_or_default("CE_CACHE_SIZE", engine.DEFAULT_CACHE_CAPACITY),
 		rules_file             = parse_env_or_default("CE_RULES_FILE", ""),
+		cache_friendly         = parse_env_or_default("CE_CACHE_FRIENDLY", "") == "1",
+		compact_ratio          = engine.DEFAULT_COMPACT_RATIO,
 	}
 
 	args := os.args[1:]
@@ -315,6 +320,23 @@ parse_cli_args :: proc() -> Config {
 			i += 1
 			continue
 		}
+		if arg == "-cache-friendly" || arg == "--cache-friendly" {
+			cfg.cache_friendly = true
+			i += 1
+			continue
+		}
+		if arg == "-no-cache-friendly" || arg == "--no-cache-friendly" {
+			cfg.no_cache_friendly = true
+			i += 1
+			continue
+		}
+		if (arg == "-compact-ratio" || arg == "--compact-ratio") && i + 1 < len(args) {
+			if cr, ok := strconv.parse_f32(args[i + 1]); ok {
+				cfg.compact_ratio = cr
+			}
+			i += 2
+			continue
+		}
 		i += 1
 	}
 
@@ -322,6 +344,9 @@ parse_cli_args :: proc() -> Config {
 		cfg.atomic_tool_pairing = true
 		if !cfg.disable_tool_filter {
 			cfg.enable_tool_filter = true
+		}
+		if !cfg.no_cache_friendly {
+			cfg.cache_friendly = true
 		}
 		if cfg.max_tool_output_tokens == 0 {
 			cfg.max_tool_output_tokens = 1024
@@ -359,6 +384,9 @@ print_help :: proc() {
 	fmt.println("  -tool-decay <f32>      Taxa de decaimento temporal para role=tool (default: 0.35 em agent)")
 	fmt.println("  -tool-filter           Ativa filtro determinístico RTK-style para role=tool (default: on em agent)")
 	fmt.println("  -rules <path>          Arquivo de regras declarativas customizadas (default: $CE_RULES_FILE)")
+	fmt.println("  -cache-friendly        Preserva prefixo imutável p/ KV Prompt Caching com checkpoints em lote (default: on em agent)")
+	fmt.println("  -no-cache-friendly     Força re-serialização TOON a cada turno (desabilita checkpoints estáveis)")
+	fmt.println("  -compact-ratio <f32>   Alvo de histerese na compactação em lote (default: 0.60)")
 	fmt.println("  -cache-size <slots>    Capacidade do cache incremental de BPE/Term_Stats (default: 2048)")
 	fmt.println("  -no-cache              Desabilita cache incremental no servidor proxy")
 	fmt.println("  -single-thread         Desabilita atendimento multi-thread no servidor proxy")
@@ -583,6 +611,10 @@ run_gain :: proc(cfg: Config) {
 	fmt.printfln("  • Filtro de ferramentas (RTK-style): %d tokens", summary.tokens_saved_filter)
 	fmt.printfln("  • Poda BM25 + Janela deslizante:     %d tokens", summary.tokens_saved_prune)
 	fmt.printfln("  • Compactação sintática TOON:        %d tokens", summary.tokens_saved_toon)
+	if summary.prefix_stable_tokens > 0 {
+		fmt.printfln("  • Prefixo estável (KV Prompt Cache): %d tokens (%.1f%% do enviado)",
+			summary.prefix_stable_tokens, engine.telemetry_prefix_stable_percent(summary))
+	}
 	fmt.printfln("\nLatência média interna: %.1f us", avg_us)
 	fmt.printfln("Economia estimada (@ $%.2f / 1M input tok): \x1b[1;32m$%.4f\x1b[0m", cfg.gain_cost_per_m, usd_saved)
 
@@ -763,12 +795,30 @@ run_serve :: proc(cfg: Config) {
 
 	msg_cache: engine.Message_Cache
 	cache_ptr: ^engine.Message_Cache = nil
+	tf_cache: engine.Tool_Filter_Cache
+	tf_cache_ptr: ^engine.Tool_Filter_Cache = nil
 	if !cfg.no_cache && cfg.cache_size > 0 {
 		msg_cache = engine.message_cache_init(cfg.cache_size)
 		cache_ptr = &msg_cache
+		tf_cache = engine.tool_filter_cache_init(min(cfg.cache_size, 512))
+		tf_cache_ptr = &tf_cache
 	}
 	defer if cache_ptr != nil {
 		engine.message_cache_destroy(cache_ptr)
+	}
+	defer if tf_cache_ptr != nil {
+		engine.tool_filter_cache_destroy(tf_cache_ptr)
+	}
+
+	prefix_cache: engine.Prefix_Cache
+	prefix_cache_ptr: ^engine.Prefix_Cache = nil
+	cache_friendly_active := cfg.cache_friendly && !cfg.no_cache_friendly
+	if cache_friendly_active {
+		prefix_cache = engine.prefix_cache_init()
+		prefix_cache_ptr = &prefix_cache
+	}
+	defer if prefix_cache_ptr != nil {
+		engine.prefix_cache_destroy(prefix_cache_ptr)
 	}
 
 	rules_set: engine.Rule_Set
@@ -802,10 +852,14 @@ run_serve :: proc(cfg: Config) {
 		default_model          = cfg.model,
 		concurrent             = !cfg.single_thread,
 		rules                  = rules_ptr,
+		tool_filter_cache      = tf_cache_ptr,
+		prefix_cache           = prefix_cache_ptr,
+		cache_friendly         = cache_friendly_active,
+		compact_ratio          = cfg.compact_ratio,
 	}
 
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
-	fmt.println("\x1b[1;32m  Context Engine v1.4 — Servidor Proxy Drop-in     \x1b[0m")
+	fmt.println("\x1b[1;32m  Context Engine v1.5 — Servidor Proxy Drop-in     \x1b[0m")
 	fmt.println("\x1b[1;32m====================================================\x1b[0m")
 	fmt.printfln("Porta:     :%d (rotas: /v1/chat/completions, /v1/models, /stats, /health)", cfg.port)
 	fmt.printfln("Upstream:  %s", cfg.upstream_url)
@@ -813,6 +867,7 @@ run_serve :: proc(cfg: Config) {
 	fmt.printfln("Orçamento: %d tokens", cfg.budget)
 	fmt.printfln("Vocab:     %s", cfg.vocab_path)
 	fmt.printfln("Modo HTTP: %s", server_cfg.concurrent ? "multi-thread concorrente" : "single-thread")
+	fmt.printfln("KV Prefix: %s", cache_friendly_active ? fmt.tprintf("cache-friendly (checkpoints em lote %.0f%%)", cfg.compact_ratio * 100.0) : "TOON por turno (clássico)")
 	if rules_ptr != nil {
 		fmt.printfln("Regras:    %d regra(s) carregada(s) de %s", len(rules_ptr.rules), cfg.rules_file)
 	}

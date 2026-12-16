@@ -80,6 +80,7 @@ main :: proc() {
 	bench_tool_filter(&tok)
 	bench_code_and_niah(&tok)
 	bench_incremental_cache(&tok, text)
+	bench_phase12_eval_and_finops(&tok)
 
 	fmt.printfln("(sink anti-otimização: %d)", bench_sink)
 }
@@ -248,6 +249,48 @@ bench_incremental_cache :: proc(tok: ^engine.Tokenizer, base_text: string) {
 	p99_ms := time.duration_milliseconds(durations[ITERS * 99 / 100])
 	fmt.printfln("Fase 9 — pesado incremental (100 msgs, 200KB, 99%% cache hit): p50 %.4f ms | p99 %.4f ms | META < 1ms: %s",
 		p50_ms, p99_ms, p99_ms < 1.0 ? "OK" : "FALHOU")
+}
+
+// ===================== Fase 12: Retenção (Acerto × Corte) & FinOps KV Cache =====================
+
+bench_phase12_eval_and_finops :: proc(tok: ^engine.Tokenizer) {
+	arena: engine.Request_Arena
+	if engine.request_arena_init(&arena) != nil {
+		return
+	}
+	defer engine.request_arena_destroy(&arena)
+	alloc := engine.request_arena_allocator(&arena)
+
+	// 1. Suíte de 12 tarefas: Taxa de retenção do sinal crítico × Redução de tokens BPE
+	results, passed, total := engine.run_task_retention_eval(tok, alloc)
+	fmt.printfln("\nFase 12 — Avaliação de Retenção × Corte de Tokens (%d/%d tarefas OK = %.1f%%):",
+		passed, total, f64(passed) / f64(total) * 100.0)
+	fmt.println("  Tarefa                                 | Orig   -> Final  | Corte  | Sinal")
+	fmt.println("  ---------------------------------------|------------------|--------|------")
+	sum_orig: u64 = 0
+	sum_final: u64 = 0
+	for r in results {
+		sum_orig += u64(r.tokens_orig)
+		sum_final += u64(r.tokens_final)
+		fmt.printfln("  %-38s | %-6d -> %-6d | %-5.1f%% | %s",
+			r.name, r.tokens_orig, r.tokens_final, r.saved_pct, r.signal_retained ? "OK" : "FALHOU")
+	}
+	avg_cut := (sum_orig > 0) ? (f64(sum_orig - sum_final) / f64(sum_orig) * 100.0) : 0.0
+	fmt.printfln("  TOTAL AGREGADO                         | %-6d -> %-6d | %-5.1f%% | %d/%d",
+		sum_orig, sum_final, avg_cut, passed, total)
+
+	// 2. Comparativo FinOps com KV Prompt Caching LIGADO (30 turnos ReAct, budget 4096)
+	finops := engine.simulate_finops_kv_cache(tok, 30, 4096, alloc)
+	fmt.println("\nFase 12 — FinOps com KV Prompt Caching LIGADO (30 turnos ReAct, budget 4096):")
+	fmt.println("  Estratégia                            | Enviados | KV Read% | Pico/T | Anthropic($)     | OpenAI($)")
+	fmt.println("  --------------------------------------|----------|----------|--------|------------------|----------")
+	base_anth := finops[0].anthropic_usd
+	for s in finops {
+		kv_pct: f64 = (s.total_sent_tokens > 0) ? (f64(s.total_cache_read_tok) / f64(s.total_sent_tokens) * 100.0) : 0.0
+		delta_pct: f64 = (base_anth > 0) ? ((s.anthropic_usd / base_anth - 1.0) * 100.0) : 0.0
+		fmt.printfln("  %s | %-8d | %-6.1f%%  | %-6d | $%.4f (%+5.1f%%) | $%.4f",
+			s.name, s.total_sent_tokens, kv_pct, s.max_turn_tokens, s.anthropic_usd, delta_pct, s.openai_usd)
+	}
 }
 
 // ===================== Fase 4: streaming & IO =====================

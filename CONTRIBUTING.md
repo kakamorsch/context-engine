@@ -13,13 +13,13 @@ muito bem-vindos!
 Execute sempre a partir da **raiz do repositório** (os caminhos em `data/` são relativos ao diretório atual):
 
 ```sh
-# Suíte completa de testes unitários e de integração local (78 testes, memory tracking ativo)
+# Suíte completa de testes unitários e de integração local (83 testes, memory tracking ativo)
 odin test src/engine
 
 # Compilação otimizada do binário
 odin build . -out:context-engine -o:speed
 
-# Benchmark completo (latência, serialização, SSE, filtros e cache incremental)
+# Benchmark completo (latência, serialização, SSE, filtros, cache, eval 12 tarefas e FinOps KV Cache)
 odin run bench -o:speed
 ```
 
