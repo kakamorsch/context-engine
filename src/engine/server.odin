@@ -32,22 +32,28 @@ HTTP_Request_Head :: struct {
 	content_length: int,
 	budget_header:  int, // X-Context-Budget (-1 se ausente)
 	is_chunked:     bool,
+	raw_header:     string, // fatia zero-copy dos cabeçalhos brutos para passthrough (User-Agent, X-Msh-*, etc.)
 }
 
 Chat_Message_Input :: struct {
-	role:         string,
-	content:      string,
-	name:         string,
-	tool_call_id: string,
-	tool_calls:   [dynamic]Tool_Call,
+	role:              string,
+	content:           string,
+	name:              string,
+	tool_call_id:      string,
+	tool_calls:        [dynamic]Tool_Call,
+	reasoning_content: string,
 }
 
 Chat_Completion_Request :: struct {
-	model:       string,
-	messages:    [dynamic]Chat_Message_Input,
-	stream:      bool,
-	temperature: Maybe(f32),
-	max_tokens:  Maybe(int),
+	model:                 string,
+	messages:              [dynamic]Chat_Message_Input,
+	stream:                bool,
+	temperature:           Maybe(f32),
+	max_tokens:            Maybe(int),
+	max_completion_tokens: Maybe(int),
+	prompt_cache_key:      string,
+	reasoning_effort:      string,
+	thinking_raw:          string,
 }
 
 Server_Request :: struct {
@@ -83,6 +89,7 @@ Server_Config :: struct {
 http_parse_request_head :: proc(header: string) -> (head: HTTP_Request_Head, ok: bool) {
 	head.content_length = -1
 	head.budget_header = -1
+	head.raw_header = header
 	rest := header
 
 	// Linha de requisição: "METHOD PATH HTTP/1.1"
@@ -166,11 +173,87 @@ http_parse_request_head :: proc(header: string) -> (head: HTTP_Request_Head, ok:
 	return head, true
 }
 
+// Extrai texto de um campo `content` OpenAI-compatible: aceita string, null ou
+// array de blocos (`[{"type":"text","text":"..."}]`, usado por Kimi Code / SDKs).
+@(private)
+extract_message_content :: proc(val: json.Value, allocator: mem.Allocator) -> string {
+	#partial switch v in val {
+	case json.String:
+		return v
+	case json.Array:
+		b := strings.builder_make(allocator)
+		first := true
+		for item in v {
+			obj, is_obj := item.(json.Object)
+			if !is_obj {
+				continue
+			}
+			if txt, has_txt := obj["text"].(json.String); has_txt {
+				if !first {
+					strings.write_byte(&b, '\n')
+				}
+				strings.write_string(&b, txt)
+				first = false
+			}
+		}
+		return strings.to_string(b)
+	}
+	return ""
+}
+
 // Deserializa o corpo JSON de uma requisição de chat completion utilizando o allocator da arena.
+// Suporta `content` tanto como string quanto como array de partes (`[{"type":"text","text":"..."}]`),
+// além de `reasoning_content`, `prompt_cache_key`, `thinking` e `max_completion_tokens`.
 parse_chat_completion_request :: proc(body: []u8, allocator: mem.Allocator) -> (req: Chat_Completion_Request, ok: bool) {
-	err := json.unmarshal(body, &req, allocator = allocator)
-	if err != nil {
+	// Fast-path: tenta unmarshal estruturado direto primeiro.
+	Wire_Message :: struct {
+		role:              string,
+		content:           json.Value,
+		name:              string,
+		tool_call_id:      string,
+		tool_calls:        [dynamic]Tool_Call,
+		reasoning_content: string,
+	}
+	Wire_Request :: struct {
+		model:                 string,
+		messages:              [dynamic]Wire_Message,
+		stream:                bool,
+		temperature:           Maybe(f32),
+		max_tokens:            Maybe(int),
+		max_completion_tokens: Maybe(int),
+		prompt_cache_key:      string,
+		reasoning_effort:      string,
+		thinking:              json.Value,
+	}
+
+	wire: Wire_Request
+	if err := json.unmarshal(body, &wire, allocator = allocator); err != nil {
 		return req, false
+	}
+
+	req.model = wire.model
+	req.stream = wire.stream
+	req.temperature = wire.temperature
+	req.max_tokens = wire.max_tokens
+	req.max_completion_tokens = wire.max_completion_tokens
+	req.prompt_cache_key = wire.prompt_cache_key
+	req.reasoning_effort = wire.reasoning_effort
+	if wire.thinking != nil {
+		if tb, merr := json.marshal(wire.thinking, allocator = allocator); merr == nil {
+			req.thinking_raw = string(tb)
+		}
+	}
+
+	req.messages = make([dynamic]Chat_Message_Input, 0, len(wire.messages), allocator)
+	for wm in wire.messages {
+		append(&req.messages, Chat_Message_Input{
+			role              = wm.role,
+			content           = extract_message_content(wm.content, allocator),
+			name              = wm.name,
+			tool_call_id      = wm.tool_call_id,
+			tool_calls        = wm.tool_calls,
+			reasoning_content = wm.reasoning_content,
+		})
 	}
 	return req, true
 }
@@ -690,7 +773,7 @@ server_handle_chat_completions :: proc(
 			}
 		}
 
-		if push_message_cached(&ctx, cfg.tokenizer, cfg.cache, m.role, content, m.tool_call_id, m.name, tc_slice) {
+		if push_message_cached(&ctx, cfg.tokenizer, cfg.cache, m.role, content, m.tool_call_id, m.name, tc_slice, m.reasoning_content) {
 			cache_hits += 1
 		}
 		if is_tool_msg && raw_tool_tokens > 0 {
@@ -859,11 +942,26 @@ server_handle_chat_completions :: proc(
 		strings.write_string(&upstream_b, `,"stream_options":`)
 		strings.write_string(&upstream_b, so_raw)
 	}
+	if len(chat_req.prompt_cache_key) > 0 {
+		strings.write_string(&upstream_b, `,"prompt_cache_key":`)
+		write_escaped(&upstream_b, chat_req.prompt_cache_key, true)
+	}
+	if len(chat_req.thinking_raw) > 0 {
+		strings.write_string(&upstream_b, `,"thinking":`)
+		strings.write_string(&upstream_b, chat_req.thinking_raw)
+	}
+	if len(chat_req.reasoning_effort) > 0 {
+		strings.write_string(&upstream_b, `,"reasoning_effort":`)
+		write_escaped(&upstream_b, chat_req.reasoning_effort, true)
+	}
 	if t, t_ok := chat_req.temperature.?; t_ok {
 		fmt.sbprintf(&upstream_b, `,"temperature":%f`, t)
 	}
 	if mt, mt_ok := chat_req.max_tokens.?; mt_ok {
 		fmt.sbprintf(&upstream_b, `,"max_tokens":%d`, mt)
+	}
+	if mct, mct_ok := chat_req.max_completion_tokens.?; mct_ok {
+		fmt.sbprintf(&upstream_b, `,"max_completion_tokens":%d`, mct)
 	}
 	strings.write_byte(&upstream_b, '}')
 
@@ -871,7 +969,8 @@ server_handle_chat_completions :: proc(
 
 	// Headers upstream: se o cliente enviou placeholder local (ex.: Hermes `no-key-required`),
 	// prefere `cfg.upstream_key` quando configurado no daemon.
-	upstream_headers := make([dynamic]string, 0, 2, alloc)
+	// Preserva também User-Agent e headers X-Msh-* (requeridos por Kimi Coding API).
+	upstream_headers := make([dynamic]string, 0, 10, alloc)
 	append(&upstream_headers, "Content-Type: application/json")
 	client_auth := req.head.authorization
 	is_placeholder_auth := strings.equal_fold(client_auth, "Bearer no-key-required") ||
@@ -883,6 +982,37 @@ server_handle_chat_completions :: proc(
 		append(&upstream_headers, strings.concatenate({"Authorization: ", client_auth}, alloc))
 	} else if cfg.upstream_key != "" {
 		append(&upstream_headers, strings.concatenate({"Authorization: Bearer ", cfg.upstream_key}, alloc))
+	}
+	if len(req.head.raw_header) > 0 {
+		rest := req.head.raw_header
+		// Pula a linha de requisição HTTP
+		if nl := strings.index_byte(rest, '\n'); nl >= 0 {
+			rest = rest[nl + 1:]
+		} else {
+			rest = ""
+		}
+		for len(rest) > 0 {
+			hline := rest
+			if nl := strings.index_byte(rest, '\n'); nl >= 0 {
+				hline = strings.trim_right(rest[:nl], "\r")
+				rest = rest[nl + 1:]
+			} else {
+				hline = strings.trim_right(rest, "\r")
+				rest = ""
+			}
+			colon := strings.index_byte(hline, ':')
+			if colon <= 0 {
+				continue
+			}
+			hname := strings.trim_space(hline[:colon])
+			if strings.equal_fold(hname, "user-agent") ||
+				(len(hname) >= 6 && strings.equal_fold(hname[:6], "x-msh-")) {
+				hval := strings.trim_space(hline[colon + 1:])
+				if len(hval) > 0 {
+					append(&upstream_headers, strings.concatenate({hname, ": ", hval}, alloc))
+				}
+			}
+		}
 	}
 
 	upstream_url := cfg.upstream_url

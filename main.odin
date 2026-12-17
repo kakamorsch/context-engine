@@ -72,6 +72,22 @@ parse_int_env_or_default :: proc(env_name: string, def: int) -> int {
 	return def
 }
 
+default_vocab_path :: proc() -> string {
+	if env_v, ok := os.lookup_env("VOCAB_PATH", context.allocator); ok && len(env_v) > 0 {
+		return env_v
+	}
+	if os.exists("data/vocab.bpe") {
+		return "data/vocab.bpe"
+	}
+	if home, hok := os.lookup_env("HOME", context.allocator); hok && len(home) > 0 {
+		global_v := fmt.aprintf("%s/.local/share/context-engine/vocab.bpe", strings.trim_right(home, "/"))
+		if os.exists(global_v) {
+			return global_v
+		}
+	}
+	return "data/vocab.bpe"
+}
+
 parse_cli_args :: proc() -> Config {
 	cfg := Config{
 		cmd                    = "serve",
@@ -81,7 +97,7 @@ parse_cli_args :: proc() -> Config {
 		upstream_key           = parse_env_or_default("OPENAI_API_KEY", ""),
 		budget                 = parse_int_env_or_default("CONTEXT_BUDGET", 4096),
 		model                  = parse_env_or_default("DEFAULT_MODEL", "llama3"),
-		vocab_path             = parse_env_or_default("VOCAB_PATH", "data/vocab.bpe"),
+		vocab_path             = default_vocab_path(),
 		max_tool_output_tokens = parse_int_env_or_default("MAX_TOOL_OUTPUT_TOKENS", 0),
 		tool_recency_decay     = 0,
 		atomic_tool_pairing    = false,

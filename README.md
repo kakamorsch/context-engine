@@ -19,7 +19,7 @@ cd context-engine
 odin build . -out:context-engine -o:speed
 ```
 
-*(Execute o binário a partir da raiz do projeto ou informe `-vocab /caminho/para/vocab.bpe`.)*
+*(O binário resolve automaticamente `data/vocab.bpe` na raiz do projeto ou `~/.local/share/context-engine/vocab.bpe` em instalações globais; também aceita `-vocab <caminho>` ou `VOCAB_PATH`. Para build sem `clang`/`libcurl-dev`, daemon `systemd` e troubleshooting de `agy`/`kimi`, veja [docs/SETUP_TROUBLESHOOTING.md](docs/SETUP_TROUBLESHOOTING.md).)*
 
 ---
 
@@ -197,6 +197,7 @@ Rode `./context-engine help` para ver todas as opções disponíveis.
 
 ## Documentação
 
+- **[Instalação, Integração (`agy` & `kimi`) e Troubleshooting](docs/SETUP_TROUBLESHOOTING.md)** — build sem `clang`/`libcurl-dev`, instalação global, daemon `systemd`, OAuth do Kimi Code v2.9+ e contrato `PreToolUse` do Antigravity.
 - **[Arquitetura, Progresso (Fases 1–12) & Benchmarks](docs/ARCHITECTURE.md)** — detalhamento interno DOD, decisão TOON vs. TRON, benchmark FinOps com KV Prompt Caching, avaliação de retenção (12/12 tarefas) e baselines medidos.
 - **[Roadmap (Fases 13–15)](docs/ROADMAP.md)** — próximos ciclos planejados (roteamento de `tools: [...]`, API Anthropic `/v1/messages`, releases).
 - **[Guia de Contribuição](CONTRIBUTING.md)** — como rodar os testes, benchmarks, regras DOD e fluxo de PRs.

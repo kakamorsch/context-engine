@@ -5,8 +5,9 @@ muito bem-vindos!
 
 ## Pré-requisitos
 
-- **Compilador Odin** recente (testado com `dev-2026-10`).
+- **Compilador Odin** recente (testado com `dev-2026-10` e `dev-2026-12`).
 - **libcurl** instalada no sistema (necessária apenas para link do transporte HTTPS/TLS em `src/engine/http_curl.odin`).
+- *(Em sistemas Linux sem `clang` ou sem o symlink `libcurl.so` de desenvolvimento, veja as instruções sem `sudo` em [docs/SETUP_TROUBLESHOOTING.md](docs/SETUP_TROUBLESHOOTING.md).)*
 
 ## Executando Testes e Benchmarks
 

@@ -263,6 +263,15 @@ export function register(api: any) {
 	return strings.to_string(b)
 }
 
+@(private)
+ensure_dir_exists :: proc(dir: string) -> bool {
+	if os.exists(dir) {
+		return true
+	}
+	err := os.make_directory_all(dir)
+	return err == nil || err == .Exist
+}
+
 // Instala arquivos de integração para pi.dev em `<home>/.local/share/context-engine/integrations/pi/`.
 install_pi_integration :: proc(
 	home_dir: string,
@@ -273,7 +282,7 @@ install_pi_integration :: proc(
 		return "", "", false
 	}
 	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/pi", strings.trim_right(home_dir, "/"), allocator = allocator)
-	if os.make_directory_all(dir) != nil {
+	if !ensure_dir_exists(dir) {
 		return "", "", false
 	}
 	models_path = fmt.aprintf("%s/models.json", dir, allocator = allocator)
@@ -297,7 +306,7 @@ install_openclaw_integration :: proc(
 		return "", "", false
 	}
 	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/openclaw", strings.trim_right(home_dir, "/"), allocator = allocator)
-	if os.make_directory_all(dir) != nil {
+	if !ensure_dir_exists(dir) {
 		return "", "", false
 	}
 	config_path = fmt.aprintf("%s/openclaw-provider.json", dir, allocator = allocator)
@@ -321,7 +330,7 @@ install_hermes_integration :: proc(
 		return "", false
 	}
 	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/hermes", strings.trim_right(home_dir, "/"), allocator = allocator)
-	if os.make_directory_all(dir) != nil {
+	if !ensure_dir_exists(dir) {
 		return "", false
 	}
 	guide_path = fmt.aprintf("%s/hermes-setup.yaml", dir, allocator = allocator)
@@ -359,7 +368,7 @@ install_claude_hook :: proc(
 		return "", "", "", false
 	}
 	hooks_dir := fmt.aprintf("%s/.local/share/context-engine/hooks", strings.trim_right(home_dir, "/"), allocator = allocator)
-	if derr := os.make_directory_all(hooks_dir); derr != nil {
+	if !ensure_dir_exists(hooks_dir) {
 		return "", "", "", false
 	}
 
@@ -405,30 +414,26 @@ ce_bin, tee_dir = sys.argv[1], sys.argv[2]
 try:
     data = json.load(sys.stdin)
 except Exception:
-    print("{}")
     sys.exit(0)
 
 cmd = (data.get("toolCall", {}).get("args") or {}).get("CommandLine", "")
 if not cmd or "context-engine " in cmd:
-    print("{}")
     sys.exit(0)
 
-# Escape hatch explícito ou pipelines/comandos compostos -> pass-through seguro
+# Escape hatch explícito ou pipelines/comandos compostos -> pass-through seguro (stdout vazio + exit 0)
 if any(tok in cmd for tok in ("--nocapture", "--verbose", " -vv", "--raw", "--no-filter", "<<", "&&", "||", ";", "|")):
-    print("{}")
     sys.exit(0)
 
 NOISY_PREFIXES = (
     "npm test", "pnpm test", "yarn test", "vitest", "npx vitest", "jest", "npx jest",
     "go test", "cargo test", "cargo build", "cargo clippy", "pytest", "python -m pytest", "python3 -m pytest",
     "odin test", "odin check", "git status", "git diff", "git log",
-    "docker build", "docker pull", "docker logs", "kubectl ", "terraform plan", "terraform apply",
+    "docker build", "docker pull", "docker logs", "kubectl ", "terraform plan",
     "eslint", "npx eslint", "tsc", "npx tsc",
 )
 
 stripped = cmd.lstrip()
 if not stripped.startswith(NOISY_PREFIXES):
-    print("{}")
     sys.exit(0)
 
 tee_part = f" -tee-dir {shlex.quote(tee_dir)}" if tee_dir else ""
@@ -489,7 +494,7 @@ install_agy_integration :: proc(
 		return "", "", "", false
 	}
 	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/agy", strings.trim_right(home_dir, "/"), allocator = allocator)
-	if os.make_directory_all(dir) != nil {
+	if !ensure_dir_exists(dir) {
 		return "", "", "", false
 	}
 
@@ -514,15 +519,15 @@ install_agy_integration :: proc(
 // preservando Context Caching da Moonshot + fallback zero-proxy via `context-engine run`).
 generate_kimi_config :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
 	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "context-engine"
-	port := (opts.proxy_port > 0) ? opts.proxy_port : 8080
+	port := (opts.proxy_port > 0) ? opts.proxy_port : 18080
 	budget := (opts.budget > 0) ? opts.budget : 48000
 	model := opts.model_id
 	if len(model) == 0 || model == "llama3" {
-		model = "kimi-for-coding"
+		model = "k3.1-pro"
 	}
 
 	b := strings.builder_make(allocator)
-	strings.write_string(&b, "# Context Engine — Integração Kimi CLI / Kimi Code\n\n")
+	strings.write_string(&b, "# Context Engine — Integração Kimi Code / Kimi CLI\n\n")
 	strings.write_string(&b, "# 1. Subir o proxy local (modo agent + cache-friendly p/ preservar Context Caching do Kimi):\n")
 	fmt.sbprintf(&b, "# %s serve -mode agent -cache-friendly -compact-ratio 0.65 -port %d -budget %d -max-tool-tokens 2048 \\\n", bin, port, budget)
 	fmt.sbprintf(&b, "#   -model %s -upstream https://api.kimi.com/coding/v1/chat/completions", model)
@@ -530,18 +535,25 @@ generate_kimi_config :: proc(opts: Hook_Options, allocator: mem.Allocator) -> st
 		fmt.sbprintf(&b, " -tee-dir %s", opts.tee_dir)
 	}
 	strings.write_string(&b, "\n\n")
-	strings.write_string(&b, "# 2a. Opção A — Variável de ambiente (Kimi CLI / SDK):\n")
-	fmt.sbprintf(&b, "# export KIMI_BASE_URL=\"http://127.0.0.1:%d/v1\"\n", port)
-	strings.write_string(&b, "# export KIMI_API_KEY=\"${KIMI_API_KEY}\"\n\n")
-	strings.write_string(&b, "# 2b. Opção B — Trecho para ~/.kimi/config.toml:\n")
+	strings.write_string(&b, "# 2a. Opção A (Recomendada — Kimi Code v2.9+ em ~/.kimi-code/config.toml com OAuth):\n")
+	strings.write_string(&b, "#     Mantém `managed:kimi-code` intacto como fallback e reutiliza o token OAuth existente.\n")
+	fmt.sbprintf(&b, "default_model = \"context-engine/%s\"\n\n", model)
 	strings.write_string(&b, "[providers.context-engine]\n")
-	strings.write_string(&b, "type = \"openai_legacy\"\n")
-	fmt.sbprintf(&b, "base_url = \"http://127.0.0.1:%d/v1\"\n", port)
-	strings.write_string(&b, "api_key = \"${KIMI_API_KEY}\"\n\n")
-	strings.write_string(&b, "[models.kimi-ce]\n")
+	strings.write_string(&b, "type = \"kimi\"\n")
+	strings.write_string(&b, "api_key = \"\"\n")
+	fmt.sbprintf(&b, "base_url = \"http://127.0.0.1:%d/v1\"\n\n", port)
+	strings.write_string(&b, "[providers.context-engine.oauth]\n")
+	strings.write_string(&b, "storage = \"file\"\n")
+	strings.write_string(&b, "key = \"oauth/kimi-code\"\n\n")
+	fmt.sbprintf(&b, "[models.\"context-engine/%s\"]\n", model)
 	strings.write_string(&b, "provider = \"context-engine\"\n")
 	fmt.sbprintf(&b, "model = \"%s\"\n", model)
-	strings.write_string(&b, "max_context_size = 128000\n\n")
+	strings.write_string(&b, "max_context_size = 1048576\n")
+	strings.write_string(&b, "capabilities = [ \"thinking\", \"always_thinking\", \"image_in\", \"video_in\", \"tool_use\", \"dynamically_loaded_tools\" ]\n")
+	fmt.sbprintf(&b, "display_name = \"%s (Context Engine)\"\n\n", model)
+	strings.write_string(&b, "# 2b. Opção B — API Key / SDK (ou Kimi CLI legado em ~/.kimi/config.toml):\n")
+	fmt.sbprintf(&b, "# export KIMI_BASE_URL=\"http://127.0.0.1:%d/v1\"\n", port)
+	strings.write_string(&b, "# export KIMI_API_KEY=\"${KIMI_API_KEY}\"\n\n")
 	strings.write_string(&b, "# 3. Fallback zero-proxy (ambientes corporativos sem porta local):\n")
 	fmt.sbprintf(&b, "#    Use `%s run -- <comando>` nos comandos verbosos (ou adicione no AGENTS.md).\n", bin)
 	fmt.sbprintf(&b, "# 4. Telemetria: curl http://127.0.0.1:%d/stats  |  %s gain -daily\n", port, bin)
@@ -559,7 +571,7 @@ install_kimi_integration :: proc(
 		return "", false
 	}
 	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/kimi", strings.trim_right(home_dir, "/"), allocator = allocator)
-	if os.make_directory_all(dir) != nil {
+	if !ensure_dir_exists(dir) {
 		return "", false
 	}
 	config_path = fmt.aprintf("%s/kimi-setup.toml", dir, allocator = allocator)

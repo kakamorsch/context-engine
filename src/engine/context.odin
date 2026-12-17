@@ -18,11 +18,12 @@ Tool_Call :: struct {
 // `role`, `content`, `name` e `tool_call_id` são slices zero-copy: apontam para
 // buffers que vivem na arena da requisição ou strings estáticas.
 Message :: struct {
-	role:         string,
-	content:      string,
-	name:         string,
-	tool_call_id: string,
-	tool_calls:   []Tool_Call,
+	role:              string,
+	content:           string,
+	name:              string,
+	tool_call_id:      string,
+	tool_calls:        []Tool_Call,
+	reasoning_content: string,
 }
 
 // Message_Score guarda as estatísticas de peso de uma mensagem na janela
@@ -66,6 +67,7 @@ push_message :: proc(
 	tool_call_id: string = "",
 	name: string = "",
 	tool_calls: []Tool_Call = nil,
+	reasoning_content: string = "",
 ) {
 	alloc := ctx.messages.allocator
 	effective_content := content
@@ -82,11 +84,12 @@ push_message :: proc(
 
 	tokens := encode(tok, effective_content, alloc)
 	append(&ctx.messages, Message{
-		role         = role,
-		content      = content,
-		name         = name,
-		tool_call_id = tool_call_id,
-		tool_calls   = tool_calls,
+		role              = role,
+		content           = content,
+		name              = name,
+		tool_call_id      = tool_call_id,
+		tool_calls        = tool_calls,
+		reasoning_content = reasoning_content,
 	})
 	append(&ctx.scores, Message_Score{
 		msg_index         = len(ctx.messages) - 1,
@@ -104,13 +107,15 @@ push_message_raw :: proc(
 	tool_call_id: string = "",
 	name: string = "",
 	tool_calls: []Tool_Call = nil,
+	reasoning_content: string = "",
 ) {
 	append(&ctx.messages, Message{
-		role         = role,
-		content      = content,
-		name         = name,
-		tool_call_id = tool_call_id,
-		tool_calls   = tool_calls,
+		role              = role,
+		content           = content,
+		name              = name,
+		tool_call_id      = tool_call_id,
+		tool_calls        = tool_calls,
+		reasoning_content = reasoning_content,
 	})
 	append(&ctx.scores, Message_Score{msg_index = len(ctx.messages) - 1})
 	append(&ctx.term_stats, Term_Stats{})

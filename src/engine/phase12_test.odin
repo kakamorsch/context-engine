@@ -396,6 +396,7 @@ test_init_agy_and_kimi_integrations :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(agy_script, `"CommandLine"`), "agy hook deve ler/sobrescrever CommandLine")
 	testing.expect(t, strings.contains(agy_script, `"overwrite"`), "agy hook deve usar campo overwrite do contrato PreToolUse")
 	testing.expect(t, strings.contains(agy_script, "/usr/local/bin/context-engine"), "agy hook deve embutir binary_path")
+	testing.expect(t, !strings.contains(agy_script, `print("{}")`), "agy hook nao pode imprimir {} no pass-through (causa deny no PreToolUse)")
 
 	agy_hooks := generate_agy_hooks_json("/home/u/.local/share/context-engine/integrations/agy/ce-agy-hook.sh", alloc)
 	testing.expect(t, strings.contains(agy_hooks, `"PreToolUse"`), "hooks.json deve declarar PreToolUse")
@@ -405,4 +406,33 @@ test_init_agy_and_kimi_integrations :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(kimi_cfg, "api.kimi.com/coding/v1/chat/completions"), "kimi config deve apontar upstream oficial")
 	testing.expect(t, strings.contains(kimi_cfg, "KIMI_BASE_URL=\"http://127.0.0.1:8080/v1\""), "kimi config deve expor KIMI_BASE_URL")
 	testing.expect(t, strings.contains(kimi_cfg, "-cache-friendly"), "kimi config deve usar modo cache-friendly")
+	testing.expect(t, strings.contains(kimi_cfg, "[providers.context-engine.oauth]"), "kimi config deve documentar compartilhamento OAuth")
+}
+
+@(test)
+test_parse_array_content_and_reasoning_content :: proc(t: ^testing.T) {
+	arena: Request_Arena
+	testing.expect(t, request_arena_init(&arena) == nil, "arena")
+	defer request_arena_destroy(&arena)
+	alloc := request_arena_allocator(&arena)
+
+	payload := `{"model":"k3.1-pro","stream":true,"prompt_cache_key":"sess_123","thinking":{"type":"enabled","keep":"all"},"max_completion_tokens":8192,"messages":[{"role":"assistant","reasoning_content":"step 1 think","tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{\"path\":\"README.md\"}"}}]},{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"line1"},{"type":"text","text":"line2"}]}]}`
+	req, ok := parse_chat_completion_request(transmute([]u8)payload, alloc)
+	testing.expect(t, ok, "deve aceitar content em array e reasoning_content")
+	testing.expect_value(t, req.prompt_cache_key, "sess_123")
+	testing.expect(t, strings.contains(req.thinking_raw, `"enabled"`), "deve preservar thinking")
+	testing.expect_value(t, len(req.messages), 2)
+	testing.expect_value(t, req.messages[0].reasoning_content, "step 1 think")
+	testing.expect_value(t, req.messages[1].content, "line1\nline2")
+
+	// Serialização nativa deve preservar reasoning_content em mensagens assistant
+	b := strings.builder_make(alloc)
+	m := Message{
+		role              = "assistant",
+		reasoning_content = "step 1 think",
+		tool_calls        = req.messages[0].tool_calls[:],
+	}
+	write_native_message_json(&b, &m)
+	native := strings.to_string(b)
+	testing.expect(t, strings.contains(native, `"reasoning_content":"step 1 think"`), "write_native_message_json deve emitir reasoning_content")
 }

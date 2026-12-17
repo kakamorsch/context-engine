@@ -198,6 +198,10 @@ write_native_message_json :: proc(b: ^strings.Builder, m: ^Message) {
 		strings.write_string(b, `,"tool_call_id":`)
 		write_escaped(b, m.tool_call_id, true)
 	}
+	if len(m.reasoning_content) > 0 {
+		strings.write_string(b, `,"reasoning_content":`)
+		write_escaped(b, m.reasoning_content, true)
+	}
 	if len(m.tool_calls) > 0 {
 		strings.write_string(b, `,"tool_calls":[`)
 		for tc, i in m.tool_calls {
