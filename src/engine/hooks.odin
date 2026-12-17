@@ -20,6 +20,8 @@ Hook_Target :: enum {
 	Hermes,
 	Pi,
 	OpenClaw,
+	Agy,
+	Kimi,
 	Shell,
 }
 
@@ -93,25 +95,27 @@ generate_claude_settings_snippet :: proc(hook_script_path: string, allocator: me
 generate_hermes_config :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
 	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "./context-engine"
 	port := (opts.proxy_port > 0) ? opts.proxy_port : 8080
-	budget := (opts.budget > 0) ? opts.budget : 8192
+	budget := (opts.budget > 0) ? opts.budget : 48000
 	model := (len(opts.model_id) > 0) ? opts.model_id : "MiniMax-M3"
 
 	b := strings.builder_make(allocator)
-	strings.write_string(&b, "# 1. Subir o daemon Context Engine em modo agent (concorrente, /v1/models ativo):\n")
-	fmt.sbprintf(&b, "%s serve -mode agent -port %d -budget %d -model %s", bin, port, budget, model)
+	strings.write_string(&b, "# 1. Subir o daemon Context Engine em modo agent (cache-friendly + passthrough p/ read_file/skill_view):\n")
+	fmt.sbprintf(&b, "%s serve -mode agent -cache-friendly -compact-ratio 0.65 -port %d -budget %d -max-tool-tokens 2048 -model %s", bin, port, budget, model)
 	if len(opts.tee_dir) > 0 {
 		fmt.sbprintf(&b, " -tee-dir %s", opts.tee_dir)
 	}
-	strings.write_string(&b, " \\\n  -upstream https://api.openai.com/v1/chat/completions\n\n")
-	strings.write_string(&b, "# 2a. Opção A — ~/.hermes/.env:\n")
+	strings.write_string(&b, " \\\n  -upstream https://api.minimax.io/v1/chat/completions -api-key \"$MINIMAX_API_KEY\"\n\n")
+	strings.write_string(&b, "# 2a. Opção A (recomendada) — ~/.hermes/config.yaml:\n")
+	strings.write_string(&b, "model:\n")
+	fmt.sbprintf(&b, "  default: %s\n", model)
+	strings.write_string(&b, "  provider: custom\n")
+	fmt.sbprintf(&b, "  base_url: http://127.0.0.1:%d/v1\n", port)
+	strings.write_string(&b, "  api_mode: chat_completions\n\n")
+	strings.write_string(&b, "# 2b. Opção B — ~/.hermes/.env ou custom_providers:\n")
 	fmt.sbprintf(&b, "OPENAI_BASE_URL=\"http://127.0.0.1:%d/v1\"\n", port)
-	strings.write_string(&b, "OPENAI_API_KEY=\"${OPENAI_API_KEY}\"\n\n")
-	strings.write_string(&b, "# 2b. Opção B — ~/.hermes/config.yaml:\n")
-	strings.write_string(&b, "custom_providers:\n")
-	strings.write_string(&b, "  - name: context-engine\n")
-	fmt.sbprintf(&b, "    base_url: http://127.0.0.1:%d/v1\n", port)
-	strings.write_string(&b, "    api_key: ${OPENAI_API_KEY}\n")
-	fmt.sbprintf(&b, "    model: %s\n\n", model)
+	strings.write_string(&b, "# custom_providers:\n")
+	strings.write_string(&b, "#   - name: context-engine\n")
+	fmt.sbprintf(&b, "#     base_url: http://127.0.0.1:%d/v1\n\n", port)
 	fmt.sbprintf(&b, "# Validação /models (window=128000): curl http://127.0.0.1:%d/v1/models\n", port)
 	fmt.sbprintf(&b, "# Telemetria em tempo real:          curl http://127.0.0.1:%d/stats\n", port)
 	return strings.to_string(b)
@@ -374,4 +378,193 @@ install_claude_hook :: proc(
 		return "", "", "", false
 	}
 	return script_path, snippet_path, snippet_json, true
+}
+
+// Gera script wrapper `ce-agy-hook.sh` compatível com Google Antigravity (`agy`)
+// PreToolUse (`matcher: "run_command"`) usando o contrato protojson camelCase
+// (`toolCall.args.CommandLine` -> `{"decision":"allow","overwrite":{"CommandLine":...}}`).
+// Preserva 100% do KV Prompt Caching e nunca intercepta `read_file`/`view_file`.
+generate_agy_hook_script :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "context-engine"
+	tee_dir := opts.tee_dir
+
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "#!/usr/bin/env bash\n")
+	strings.write_string(&b, "# Context Engine — Antigravity (`agy`) PreToolUse hook (gerado por `context-engine init -target agy`)\n")
+	strings.write_string(&b, "set -euo pipefail\n\n")
+	strings.write_string(&b, "CE_BIN=\"${CE_BIN:-")
+	strings.write_string(&b, bin)
+	strings.write_string(&b, "}\"\n")
+	strings.write_string(&b, "CE_TEE_DIR=\"${CE_TEE_DIR:-")
+	strings.write_string(&b, tee_dir)
+	strings.write_string(&b, "}\"\n\n")
+	strings.write_string(&b, `python3 -c '
+import json, shlex, sys
+
+ce_bin, tee_dir = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("{}")
+    sys.exit(0)
+
+cmd = (data.get("toolCall", {}).get("args") or {}).get("CommandLine", "")
+if not cmd or "context-engine " in cmd:
+    print("{}")
+    sys.exit(0)
+
+# Escape hatch explícito ou pipelines/comandos compostos -> pass-through seguro
+if any(tok in cmd for tok in ("--nocapture", "--verbose", " -vv", "--raw", "--no-filter", "<<", "&&", "||", ";", "|")):
+    print("{}")
+    sys.exit(0)
+
+NOISY_PREFIXES = (
+    "npm test", "pnpm test", "yarn test", "vitest", "npx vitest", "jest", "npx jest",
+    "go test", "cargo test", "cargo build", "cargo clippy", "pytest", "python -m pytest", "python3 -m pytest",
+    "odin test", "odin check", "git status", "git diff", "git log",
+    "docker build", "docker pull", "docker logs", "kubectl ", "terraform plan", "terraform apply",
+    "eslint", "npx eslint", "tsc", "npx tsc",
+)
+
+stripped = cmd.lstrip()
+if not stripped.startswith(NOISY_PREFIXES):
+    print("{}")
+    sys.exit(0)
+
+tee_part = f" -tee-dir {shlex.quote(tee_dir)}" if tee_dir else ""
+wrapped = f"{shlex.quote(ce_bin)} run{tee_part} -- {cmd}"
+print(json.dumps({
+    "decision": "allow",
+    "overwrite": {"CommandLine": wrapped},
+}))
+' "$CE_BIN" "$CE_TEE_DIR"
+`)
+	return strings.to_string(b)
+}
+
+// Gera snippet `~/.gemini/config/hooks.json` para Google Antigravity (`agy`).
+generate_agy_hooks_json :: proc(hook_script_path: string, allocator: mem.Allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "{\n")
+	strings.write_string(&b, "  \"context-engine-filter\": {\n")
+	strings.write_string(&b, "    \"PreToolUse\": [\n")
+	strings.write_string(&b, "      {\n")
+	strings.write_string(&b, "        \"matcher\": \"run_command\",\n")
+	strings.write_string(&b, "        \"hooks\": [\n")
+	strings.write_string(&b, "          {\n")
+	strings.write_string(&b, "            \"type\": \"command\",\n")
+	strings.write_string(&b, "            \"command\": ")
+	write_escaped(&b, hook_script_path, true)
+	strings.write_string(&b, ",\n")
+	strings.write_string(&b, "            \"timeout\": 5\n")
+	strings.write_string(&b, "          }\n")
+	strings.write_string(&b, "        ]\n")
+	strings.write_string(&b, "      }\n")
+	strings.write_string(&b, "    ]\n")
+	strings.write_string(&b, "  }\n")
+	strings.write_string(&b, "}\n")
+	return strings.to_string(b)
+}
+
+// Gera regra opcional para `~/.gemini/config/rules/context-engine.md`.
+generate_agy_rule_md :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "context-engine"
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "# Context Engine — Economia de Tokens em CLI\n\n")
+	fmt.sbprintf(&b, "- Para inspecionar rapidamente assinaturas e tipos de arquivos-fonte grandes (> 300 linhas) antes de ler o arquivo inteiro, prefira `%s filter -kind code -file <caminho>`.\n", bin)
+	fmt.sbprintf(&b, "- Para comandos de build/teste/logs verbosos fora do hook automático, use `%s run -- <comando>`.\n", bin)
+	strings.write_string(&b, "- Se precisar da saída bruta completa de um teste ou comando filtrado, passe `--verbose` ou `--nocapture`.\n")
+	return strings.to_string(b)
+}
+
+// Instala arquivos de integração para Antigravity (`agy`) em
+// `<home>/.local/share/context-engine/integrations/agy/`.
+// Não sobrescreve `~/.gemini/config/hooks.json` diretamente para segurança do usuário.
+install_agy_integration :: proc(
+	home_dir: string,
+	opts: Hook_Options,
+	allocator: mem.Allocator,
+) -> (script_path: string, hooks_json_path: string, rule_path: string, ok: bool) {
+	if len(home_dir) == 0 {
+		return "", "", "", false
+	}
+	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/agy", strings.trim_right(home_dir, "/"), allocator = allocator)
+	if os.make_directory_all(dir) != nil {
+		return "", "", "", false
+	}
+
+	script_path = fmt.aprintf("%s/ce-agy-hook.sh", dir, allocator = allocator)
+	hooks_json_path = fmt.aprintf("%s/hooks.json", dir, allocator = allocator)
+	rule_path = fmt.aprintf("%s/context-engine.md", dir, allocator = allocator)
+
+	exec_perm := os.Permissions_Read_All + os.Permissions_Execute_All + {.Write_User}
+	if os.write_entire_file(script_path, generate_agy_hook_script(opts, allocator), exec_perm) != nil {
+		return "", "", "", false
+	}
+	if os.write_entire_file(hooks_json_path, generate_agy_hooks_json(script_path, allocator)) != nil {
+		return "", "", "", false
+	}
+	if os.write_entire_file(rule_path, generate_agy_rule_md(opts, allocator)) != nil {
+		return "", "", "", false
+	}
+	return script_path, hooks_json_path, rule_path, true
+}
+
+// Gera guia + config drop-in para Kimi CLI / Kimi Code (proxy OpenAI-compatible cache-friendly
+// preservando Context Caching da Moonshot + fallback zero-proxy via `context-engine run`).
+generate_kimi_config :: proc(opts: Hook_Options, allocator: mem.Allocator) -> string {
+	bin := (len(opts.binary_path) > 0) ? opts.binary_path : "context-engine"
+	port := (opts.proxy_port > 0) ? opts.proxy_port : 8080
+	budget := (opts.budget > 0) ? opts.budget : 48000
+	model := opts.model_id
+	if len(model) == 0 || model == "llama3" {
+		model = "kimi-for-coding"
+	}
+
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "# Context Engine — Integração Kimi CLI / Kimi Code\n\n")
+	strings.write_string(&b, "# 1. Subir o proxy local (modo agent + cache-friendly p/ preservar Context Caching do Kimi):\n")
+	fmt.sbprintf(&b, "# %s serve -mode agent -cache-friendly -compact-ratio 0.65 -port %d -budget %d -max-tool-tokens 2048 \\\n", bin, port, budget)
+	fmt.sbprintf(&b, "#   -model %s -upstream https://api.kimi.com/coding/v1/chat/completions", model)
+	if len(opts.tee_dir) > 0 {
+		fmt.sbprintf(&b, " -tee-dir %s", opts.tee_dir)
+	}
+	strings.write_string(&b, "\n\n")
+	strings.write_string(&b, "# 2a. Opção A — Variável de ambiente (Kimi CLI / SDK):\n")
+	fmt.sbprintf(&b, "# export KIMI_BASE_URL=\"http://127.0.0.1:%d/v1\"\n", port)
+	strings.write_string(&b, "# export KIMI_API_KEY=\"${KIMI_API_KEY}\"\n\n")
+	strings.write_string(&b, "# 2b. Opção B — Trecho para ~/.kimi/config.toml:\n")
+	strings.write_string(&b, "[providers.context-engine]\n")
+	strings.write_string(&b, "type = \"openai_legacy\"\n")
+	fmt.sbprintf(&b, "base_url = \"http://127.0.0.1:%d/v1\"\n", port)
+	strings.write_string(&b, "api_key = \"${KIMI_API_KEY}\"\n\n")
+	strings.write_string(&b, "[models.kimi-ce]\n")
+	strings.write_string(&b, "provider = \"context-engine\"\n")
+	fmt.sbprintf(&b, "model = \"%s\"\n", model)
+	strings.write_string(&b, "max_context_size = 128000\n\n")
+	strings.write_string(&b, "# 3. Fallback zero-proxy (ambientes corporativos sem porta local):\n")
+	fmt.sbprintf(&b, "#    Use `%s run -- <comando>` nos comandos verbosos (ou adicione no AGENTS.md).\n", bin)
+	fmt.sbprintf(&b, "# 4. Telemetria: curl http://127.0.0.1:%d/stats  |  %s gain -daily\n", port, bin)
+	return strings.to_string(b)
+}
+
+// Instala arquivos de integração para Kimi CLI em
+// `<home>/.local/share/context-engine/integrations/kimi/kimi-setup.toml`.
+install_kimi_integration :: proc(
+	home_dir: string,
+	opts: Hook_Options,
+	allocator: mem.Allocator,
+) -> (config_path: string, ok: bool) {
+	if len(home_dir) == 0 {
+		return "", false
+	}
+	dir := fmt.aprintf("%s/.local/share/context-engine/integrations/kimi", strings.trim_right(home_dir, "/"), allocator = allocator)
+	if os.make_directory_all(dir) != nil {
+		return "", false
+	}
+	config_path = fmt.aprintf("%s/kimi-setup.toml", dir, allocator = allocator)
+	if os.write_entire_file(config_path, generate_kimi_config(opts, allocator)) != nil {
+		return "", false
+	}
+	return config_path, true
 }

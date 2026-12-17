@@ -376,3 +376,33 @@ test_passthrough_read_tool_classification :: proc(t: ^testing.T) {
 	is_doc4, is_tee4 := is_passthrough_read_tool("terminal", `terminal {"cmd":"cargo test"}`, "/tmp/ce-tee")
 	testing.expect(t, !is_doc4 && !is_tee4, "terminal normal deve passar pelo compressor RTK")
 }
+
+@(test)
+test_init_agy_and_kimi_integrations :: proc(t: ^testing.T) {
+	arena: Request_Arena
+	testing.expect(t, request_arena_init(&arena) == nil, "arena")
+	defer request_arena_destroy(&arena)
+	alloc := request_arena_allocator(&arena)
+
+	opts := Hook_Options{
+		binary_path = "/usr/local/bin/context-engine",
+		tee_dir     = "/tmp/ce-tee",
+		proxy_port  = 8080,
+		budget      = 48000,
+		model_id    = "kimi-for-coding",
+	}
+
+	agy_script := generate_agy_hook_script(opts, alloc)
+	testing.expect(t, strings.contains(agy_script, `"CommandLine"`), "agy hook deve ler/sobrescrever CommandLine")
+	testing.expect(t, strings.contains(agy_script, `"overwrite"`), "agy hook deve usar campo overwrite do contrato PreToolUse")
+	testing.expect(t, strings.contains(agy_script, "/usr/local/bin/context-engine"), "agy hook deve embutir binary_path")
+
+	agy_hooks := generate_agy_hooks_json("/home/u/.local/share/context-engine/integrations/agy/ce-agy-hook.sh", alloc)
+	testing.expect(t, strings.contains(agy_hooks, `"PreToolUse"`), "hooks.json deve declarar PreToolUse")
+	testing.expect(t, strings.contains(agy_hooks, `"matcher": "run_command"`), "hooks.json deve filtrar apenas run_command")
+
+	kimi_cfg := generate_kimi_config(opts, alloc)
+	testing.expect(t, strings.contains(kimi_cfg, "api.kimi.com/coding/v1/chat/completions"), "kimi config deve apontar upstream oficial")
+	testing.expect(t, strings.contains(kimi_cfg, "KIMI_BASE_URL=\"http://127.0.0.1:8080/v1\""), "kimi config deve expor KIMI_BASE_URL")
+	testing.expect(t, strings.contains(kimi_cfg, "-cache-friendly"), "kimi config deve usar modo cache-friendly")
+}

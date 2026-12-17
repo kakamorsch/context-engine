@@ -88,7 +88,13 @@ Cada resposta inclui headers de telemetria: `X-Tokens-Original`, `X-Tokens-Filte
 Gere configurações prontas de proxy e/ou hooks de ferramenta para os principais ecossistemas:
 
 ```sh
-# Hermes Agent (~/.hermes/.env + ~/.hermes/config.yaml + validação /v1/models)
+# Google Antigravity / agy (hook PreToolUse p/ run_command + regra opcional; zero proxy)
+./context-engine init -target agy -g
+
+# Kimi CLI / Kimi Code (proxy OpenAI-compatible cache-friendly + ~/.kimi/config.toml)
+./context-engine init -target kimi -g
+
+# Hermes Agent (~/.hermes/config.yaml + daemon cache-friendly + validação /v1/models)
 ./context-engine init -target hermes -model MiniMax-M3
 
 # pi.dev / pidotdev (~/.pi/agent/models.json + extensão TypeScript tool:call)

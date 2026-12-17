@@ -360,7 +360,7 @@ parse_cli_args :: proc() -> Config {
 }
 
 print_help :: proc() {
-	fmt.println("Context Engine v1.4 — Harness de ultra-performance para contexto de LLMs")
+	fmt.println("Context Engine v1.5 — Harness de ultra-performance para contexto de LLMs")
 	fmt.println("\nUso:")
 	fmt.println("  context-engine [comando] [flags]")
 	fmt.println("\nComandos:")
@@ -370,7 +370,7 @@ print_help :: proc() {
 	fmt.println("  filter      Filtra e compacta saída de terminal/ferramenta/código via stdin ou -file (estilo RTK)")
 	fmt.println("  gain        Exibe dashboard de economia de tokens (BPE exato) e custo estimado")
 	fmt.println("  discover    Audita histórico de shell / sessões JSONL buscando oportunidades perdidas de economia")
-	fmt.println("  init        Gera/instala integrações para Claude Code, Hermes, pi.dev (pidotdev), OpenClaw ou Shell")
+	fmt.println("  init        Gera/instala integrações para Claude Code, Antigravity (agy), Kimi, Hermes, pi.dev, OpenClaw ou Shell")
 	fmt.println("  help        Exibe esta mensagem de ajuda")
 	fmt.println("\nFlags gerais / serve:")
 	fmt.println("  -port <num>            Porta do servidor (default: 8080 ou $PORT)")
@@ -407,7 +407,7 @@ print_help :: proc() {
 	fmt.println("  -path <dir|file>       Caminho para auditar em discover (default: shell history + ~/.claude/projects)")
 	fmt.println("  -cost-per-m <usd>      Preço por milhão de input tokens (default: 0.30)")
 	fmt.println("\nFlags de init:")
-	fmt.println("  -target <tipo>         Alvo: claude, hermes, pi (pidotdev), openclaw, shell (default: claude)")
+	fmt.println("  -target <tipo>         Alvo: claude, agy (antigravity), kimi, hermes, pi (pidotdev), openclaw, shell (default: claude)")
 	fmt.println("  -g / -write            Grava scripts/configs em ~/.local/share/context-engine/ (default: preview)")
 }
 
@@ -979,6 +979,49 @@ run_init :: proc(cfg: Config) {
 			fmt.println("\n--- context-engine-hook.ts (plugin before_tool_call) ---")
 			fmt.print(engine.generate_openclaw_hook_ts(opts, alloc))
 		}
+	case "agy", "antigravity":
+		if cfg.init_write {
+			home, hok := os.lookup_env("HOME", alloc)
+			if !hok || len(home) == 0 {
+				fmt.eprintln("Erro: variável HOME não definida")
+				return
+			}
+			spath, hpath, rpath, ok := engine.install_agy_integration(home, opts, alloc)
+			if !ok {
+				fmt.eprintln("Erro: falha ao gravar integração Antigravity (agy)")
+				return
+			}
+			fmt.printfln("Hook script instalado em: %s", spath)
+			fmt.printfln("Snippet hooks.json em:    %s  (copie/mescle em ~/.gemini/config/hooks.json)", hpath)
+			fmt.printfln("Regra opcional em:        %s  (copie para ~/.gemini/config/rules/context-engine.md)", rpath)
+		} else {
+			fmt.println("# Preview da integração Antigravity / agy (use `-g` para gravar arquivos)")
+			fmt.println("\n--- ce-agy-hook.sh (PreToolUse -> run_command) ---")
+			fmt.print(engine.generate_agy_hook_script(opts, alloc))
+			fmt.println("\n--- ~/.gemini/config/hooks.json ---")
+			fmt.print(engine.generate_agy_hooks_json("~/.local/share/context-engine/integrations/agy/ce-agy-hook.sh", alloc))
+			fmt.println("\n--- ~/.gemini/config/rules/context-engine.md (opcional) ---")
+			fmt.print(engine.generate_agy_rule_md(opts, alloc))
+		}
+	case "kimi", "kimi-cli", "moonshot":
+		kimi_opts := opts
+		if kimi_opts.budget == 4096 || kimi_opts.budget == 8192 {
+			kimi_opts.budget = 48000
+		}
+		if cfg.init_write {
+			home, hok := os.lookup_env("HOME", alloc)
+			if !hok || len(home) == 0 {
+				fmt.eprintln("Erro: variável HOME não definida")
+				return
+			}
+			if cpath, ok := engine.install_kimi_integration(home, kimi_opts, alloc); ok {
+				fmt.printfln("Integração Kimi salva em: %s", cpath)
+			} else {
+				fmt.eprintln("Erro: falha ao gravar integração Kimi")
+			}
+		} else {
+			fmt.print(engine.generate_kimi_config(kimi_opts, alloc))
+		}
 	case "claude":
 		if cfg.init_write {
 			home, hok := os.lookup_env("HOME", alloc)
@@ -1003,7 +1046,7 @@ run_init :: proc(cfg: Config) {
 			fmt.print(engine.generate_claude_settings_snippet("~/.local/share/context-engine/hooks/ce-hook.sh", alloc))
 		}
 	case:
-		fmt.eprintfln("Alvo desconhecido '%s'. Use: claude, hermes, pi (pidotdev), openclaw ou shell.", cfg.init_target)
+		fmt.eprintfln("Alvo desconhecido '%s'. Use: claude, agy, kimi, hermes, pi (pidotdev), openclaw ou shell.", cfg.init_target)
 	}
 }
 
